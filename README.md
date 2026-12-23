@@ -1,0 +1,70 @@
+# VoidPad
+
+![VoidPad settings](docs/preview.png)
+
+Your touchpad, as music controls. Hold a key, then:
+
+| Gesture (while holding the key) | Action |
+| --- | --- |
+| Swipe left / right | Previous / next track |
+| Tap or click | Play / pause |
+| Swipe up / down | Volume up / down (can be turned off) |
+
+It works with any player that responds to the keyboard media keys: Spotify, YouTube Music in a browser, Apple Music, VLC, Windows Media Player and so on.
+
+The default hold key is **Caps Lock**. A quick tap of Caps Lock on its own still toggles Caps Lock as normal; it's only held-and-swiped that becomes a gesture. You can pick Right Ctrl, Right Alt, Right Shift, Left Ctrl or Left Alt instead.
+
+## Install
+
+- **Installer:** download `VoidPad-Setup-1.0.0.exe` from the v1.0.0 release and run it. It installs just for you (no admin rights) to `%LOCALAPPDATA%\Programs\VoidPad`, adds a Start menu shortcut, and can start VoidPad with Windows.
+- **Portable:** unzip `VoidPad-1.0.0-portable.zip` anywhere and run `VoidPad.exe`.
+
+VoidPad isn't code-signed, so Windows SmartScreen may say "Windows protected your PC". Click **More info → Run anyway**.
+
+## Using it
+
+- VoidPad lives in the system tray. Click the tray icon to open settings; right-click for Enabled / Quit.
+- Settings: hold key, sensitivity, reverse swipe direction, freeze the pointer while holding, on-screen feedback, start with Windows.
+- Settings are saved in `%APPDATA%\VoidPad\settings.ini`.
+
+## How it works
+
+- With a **Windows Precision Touchpad**, VoidPad reads finger positions directly through Raw Input (HID digitizer page 0x0D), so swipes are measured on the pad itself.
+- Without one (older Synaptics/Elan drivers, or a mouse), it falls back to pointer movement, clicks and the scroll wheel while the key is held.
+- While the key is held, the pointer, clicks and scrolling are held back so nothing underneath gets clicked or scrolled.
+- It sends the standard media keys (`VK_MEDIA_PREV_TRACK`, `VK_MEDIA_PLAY_PAUSE`, `VK_MEDIA_NEXT_TRACK`, `VK_VOLUME_UP/DOWN`).
+- Written in Rust against the Win32 API directly: a single ~430 KB .exe, no runtime, near-zero CPU when idle.
+
+## Known limits
+
+- Use **one or two fingers**. Three- and four-finger swipes are reserved by Windows and never reach apps.
+- Gestures don't work while an app running **as administrator** is focused (Windows blocks normal apps from watching input there), unless VoidPad is also run as administrator.
+- If Caps Lock somehow stays "held" (for example after a remote desktop session), VoidPad lets go after 3 seconds with no key repeat.
+
+## Building from source
+
+Requires Rust 1.85+.
+
+```
+# On Windows
+cargo build --release
+
+# Cross-compiling from Linux
+rustup target add x86_64-pc-windows-gnu
+sudo apt install mingw-w64 nsis
+cargo build --release --target x86_64-pc-windows-gnu
+./tools/package.sh          # builds the installer and zips into dist/
+```
+
+`cargo test` runs the gesture-engine tests on any OS.
+
+Project layout:
+
+- `src/gesture.rs`: platform-independent gesture recognition (swipes, taps, volume steps, debouncing), with unit tests
+- `src/app/mod.rs`: tray app, keyboard/mouse hooks, hold-key logic, media key output
+- `src/app/ptp.rs`: Precision Touchpad Raw Input / HID parsing
+- `src/app/ui.rs`: settings window (custom drawn with GDI+)
+- `src/app/osd.rs`: on-screen feedback pill
+- `src/app/config.rs`: settings file and start-with-Windows
+- `installer/voidpad.nsi`: NSIS installer script
+- `tools/make_icons.py`: regenerates the icons
