@@ -22,5 +22,5 @@ TXT
 (cd installer && makensis -V2 voidpad.nsi)
 (cd dist/stage && zip -q -9 ../VoidPad-$VER-portable.zip VoidPad.exe README.txt)
 git ls-files >/dev/null 2>&1 || true
-zip -q -9 -r dist/VoidPad-$VER-source.zip Cargo.toml Cargo.lock build.rs README.md src res installer tools
+zip -q -9 -r dist/VoidPad-$VER-source.zip LICENSE Cargo.toml Cargo.lock build.rs README.md src res installer tools
 ls -la dist

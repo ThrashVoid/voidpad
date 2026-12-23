@@ -2,6 +2,7 @@
 name = "voidpad"
 version = "1.0.0"
 description = "Hold a key and use your touchpad as media controls on Windows"
+license = "MIT"
 edition = "2024"
 
 [dependencies]

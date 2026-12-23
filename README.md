@@ -68,3 +68,7 @@ Project layout:
 - `src/app/config.rs`: settings file and start-with-Windows
 - `installer/voidpad.nsi`: NSIS installer script
 - `tools/make_icons.py`: regenerates the icons
+
+## License
+
+MIT. See [LICENSE](LICENSE).
