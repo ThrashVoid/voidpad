@@ -17,6 +17,7 @@ BEGIN
       VALUE "FileDescription", "VoidPad - touchpad media controls"
       VALUE "FileVersion", "1.0.0"
       VALUE "InternalName", "VoidPad"
+      VALUE "LegalCopyright", "Copyright (c) 2026 Shaik Hanif"
       VALUE "OriginalFilename", "VoidPad.exe"
       VALUE "ProductName", "VoidPad"
       VALUE "ProductVersion", "1.0.0"

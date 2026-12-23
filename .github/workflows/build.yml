@@ -1,0 +1,132 @@
+name: Build
+
+# Every push and pull request: run the tests and build unsigned VoidPad.exe, the installer and the zips.
+# A version tag (v1.0.0, ...) with the SignPath secrets set: also sign VoidPad.exe, build the installer
+# around the signed exe, then sign the installer. Each signing request waits for manual approval in SignPath.
+#
+# Built on Ubuntu with mingw-w64 and NSIS, the same toolchain as tools/package.sh, because NSIS's own
+# Windows download has no 64-bit installer stubs.
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+# Needed by the SignPath action to read the build's artifacts in a private repository.
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    env:
+      SIGN: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.SIGNPATH_API_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mingw-w64 nsis zip
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
+          rustup default stable
+
+      - name: Read version
+        id: version
+        run: |
+          VER=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF#refs/tags/v}" != "$VER" ]]; then
+            echo "::error::Tag ${GITHUB_REF#refs/tags/} doesn't match Cargo.toml version $VER"; exit 1
+          fi
+          grep -q "\"ProductVersion\", \"$VER\"" res/voidpad.rc \
+            || { echo "::error::res/voidpad.rc ProductVersion doesn't match $VER"; exit 1; }
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build VoidPad.exe
+        run: tools/package.sh exe
+
+      # ---- Sign VoidPad.exe (version tags only) ----
+      - name: Upload unsigned VoidPad.exe
+        id: upload-exe
+        if: env.SIGN == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/stage/VoidPad.exe
+          archive: false
+
+      - name: Sign VoidPad.exe with SignPath
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload-exe.outputs.artifact-id }}
+          skip-decompress: true
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: dist/signed-exe
+          parameters: |
+            version: ${{ toJSON(steps.version.outputs.version) }}
+
+      - name: Use the signed VoidPad.exe
+        if: env.SIGN == 'true'
+        run: |
+          SIGNED=$(find dist/signed-exe -type f -iname '*.exe' | head -1)
+          test -n "$SIGNED"
+          cp "$SIGNED" dist/stage/VoidPad.exe
+
+      # ---- Installer ----
+      - name: Build installer
+        run: tools/package.sh installer
+
+      - name: Upload unsigned installer
+        id: upload-setup
+        if: env.SIGN == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          path: dist/VoidPad-Setup-${{ steps.version.outputs.version }}.exe
+          archive: false
+
+      - name: Sign installer with SignPath
+        if: env.SIGN == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.upload-setup.outputs.artifact-id }}
+          skip-decompress: true
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: dist/signed-setup
+          parameters: |
+            version: ${{ toJSON(steps.version.outputs.version) }}
+
+      - name: Use the signed installer
+        if: env.SIGN == 'true'
+        run: |
+          SIGNED=$(find dist/signed-setup -type f -iname '*.exe' | head -1)
+          test -n "$SIGNED"
+          cp "$SIGNED" "dist/VoidPad-Setup-${{ steps.version.outputs.version }}.exe"
+
+      # ---- Zips and output ----
+      - name: Build zips
+        run: tools/package.sh zips
+
+      - name: Upload build
+        uses: actions/upload-artifact@v7
+        with:
+          name: VoidPad-${{ steps.version.outputs.version }}${{ env.SIGN == 'true' && '-signed' || '-unsigned' }}
+          path: |
+            dist/VoidPad-Setup-*.exe
+            dist/VoidPad-*-portable.zip
+            dist/VoidPad-*-source.zip

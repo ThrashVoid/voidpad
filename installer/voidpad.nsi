@@ -3,7 +3,9 @@ Target amd64-unicode
 SetCompressor /SOLID lzma
 
 !define APPNAME "VoidPad"
-!define VERSION "1.0.0"
+!ifndef VERSION
+  !define VERSION "1.0.0"
+!endif
 !define EXE "VoidPad.exe"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\VoidPad"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
@@ -15,12 +17,13 @@ InstallDirRegKey HKCU "Software\VoidPad" "InstallDir"
 RequestExecutionLevel user
 BrandingText "VoidPad ${VERSION}"
 
-VIProductVersion "1.0.0.0"
+VIProductVersion "${VERSION}.0"
 VIAddVersionKey "ProductName" "VoidPad"
 VIAddVersionKey "FileDescription" "VoidPad Setup"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
-VIAddVersionKey "LegalCopyright" ""
+VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 Shaik Hanif"
+VIAddVersionKey "CompanyName" "VoidPad"
 
 !include "MUI2.nsh"
 !include "FileFunc.nsh"

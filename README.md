@@ -58,6 +58,8 @@ cargo build --release --target x86_64-pc-windows-gnu
 
 `cargo test` runs the gesture-engine tests on any OS.
 
+GitHub Actions (`.github/workflows/build.yml`) runs the tests and builds the installer and zips on every push. On a version tag such as `v1.0.0` it also sends `VoidPad.exe` and then the installer to SignPath for signing, once the signing secrets are set (see below).
+
 Project layout:
 
 - `src/gesture.rs`: platform-independent gesture recognition (swipes, taps, volume steps, debouncing), with unit tests
@@ -68,6 +70,28 @@ Project layout:
 - `src/app/config.rs`: settings file and start-with-Windows
 - `installer/voidpad.nsi`: NSIS installer script
 - `tools/make_icons.py`: regenerates the icons
+- `.github/workflows/build.yml`: CI build and SignPath signing
+- `.signpath/artifact-configurations/default.xml`: what SignPath is allowed to sign
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+Team roles and their members:
+
+- Authors (committers): [Shaik Hanif (@ThrashVoid)](https://github.com/ThrashVoid)
+- Reviewers: [Shaik Hanif (@ThrashVoid)](https://github.com/ThrashVoid)
+- Approvers: [Shaik Hanif (@ThrashVoid)](https://github.com/ThrashVoid)
+
+Every signed file is built from this repository's source by GitHub Actions, and each release is approved by hand before it is signed. Only `VoidPad.exe` and the VoidPad installer are signed, and both carry VoidPad's product name and version.
+
+Signed releases start once SignPath Foundation has accepted the project. Until then, builds are unsigned.
+
+### Privacy policy
+
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+VoidPad has no network code at all. It reads touchpad, keyboard and mouse input on your PC only while you hold the chosen key, sends media keys to Windows, and saves its settings to `%APPDATA%\VoidPad\settings.ini`.
 
 ## License
 

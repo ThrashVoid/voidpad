@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SignPath artifact configuration for VoidPad.
+  Paste this into the SignPath project as its default artifact configuration.
+  The CI workflow uploads one .exe at a time (VoidPad.exe, then the installer),
+  so the root element is a single PE file. Both must carry VoidPad's product
+  name and the release version, which the workflow passes in as "version".
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <pe-file product-name="VoidPad" product-version="${version}">
+    <authenticode-sign />
+  </pe-file>
+</artifact-configuration>
