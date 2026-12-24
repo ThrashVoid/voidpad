@@ -309,11 +309,8 @@ fn screen_reader() {
         slider.SetValue(8.0).unwrap();
         wait_for("the slider to be saved", || app.settings().contains("sensitivity=8"));
 
-        let hold_key = first
-            .iter()
-            .filter_map(|e| e.1.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId).ok())
-            .next()
-            .expect("the first drop-down is the key");
+        let hold_key: IUIAutomationExpandCollapsePattern =
+            get(&first, "Key to hold").GetCurrentPatternAs(UIA_ExpandCollapsePatternId).unwrap();
         hold_key.Expand().unwrap();
         ms(400);
         shoot("menu", hwnd);

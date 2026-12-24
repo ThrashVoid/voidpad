@@ -39,6 +39,7 @@ jobs:
           cargo test --locked --test windows -- --ignored --nocapture
 
       - name: Draw every state of the window
+        if: always()
         run: cargo run --locked --release --features devtools -- --snapshot shots
 
       - name: Keep the pictures
