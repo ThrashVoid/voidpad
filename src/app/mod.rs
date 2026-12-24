@@ -1,580 +1,548 @@
-//! VoidPad for Windows: tray app, keyboard/mouse hooks, touchpad input and
-//! media keys. Everything runs on one thread; the hooks only record input and
-//! post messages, so they stay fast.
+//! VoidPad for Windows. This thread owns the tray icon, the settings window and
+//! the pill; `input` listens to the keyboard and the touchpad on its own thread,
+//! `audio` and `media` do the slow work on theirs.
 
+mod a11y;
 mod audio;
-mod config;
 mod gfx;
+mod input;
+mod media;
 mod osd;
+mod paint;
 mod ptp;
+#[cfg(feature = "devtools")]
+mod snapshot;
+mod store;
+mod system;
 mod ui;
 mod util;
 
-use crate::gesture::{Action, GestureEngine};
-use config::Config;
-use std::cell::Cell;
-use util::{now_ms, wide};
+use crate::gesture::{Action, Gesture};
+use crate::settings::Settings;
+use crate::view::{Change, Model};
+use paint::Symbol;
+use std::cell::RefCell;
+use std::os::windows::io::AsRawHandle;
+use std::ptr::{null, null_mut};
+use std::time::Duration;
+use util::{instance, now_ms, post, wide};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::RemoteDesktop::*;
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 use windows_sys::Win32::UI::HiDpi::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-use windows_sys::Win32::UI::Input::HRAWINPUT;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const MAIN_CLASS: &str = "VoidPadMain";
 const WM_TRAY: u32 = WM_APP + 1;
-const WM_VP_ACTION: u32 = WM_APP + 2;
-const WM_VP_CAPS: u32 = WM_APP + 3;
+// These two are also sent by other versions of VoidPad, so they must not change.
 const WM_VP_SHOW: u32 = WM_APP + 4;
 const WM_VP_QUIT: u32 = WM_APP + 5;
-const WM_VP_HOLD: u32 = WM_APP + 6;
-const TIMER_HOLD: usize = 1;
-const TIMER_DEVICES: usize = 2;
-/// Marks input VoidPad sends itself, so its own hooks let it through.
-const MAGIC: usize = 0x564F_4944; // "VOID"
-const CAPS_TAP_MS: u64 = 1000;
-const CAPS_WATCHDOG_MS: u64 = 3000;
+const WM_VOLUME: u32 = WM_APP + 30;
+const WM_MEDIA: u32 = WM_APP + 31;
+
+const TIMER_RESULT: usize = 1;
+const TIMER_SAVE: usize = 2;
+const TIMER_TRAY: usize = 3;
+/// How long the window says what the last gesture did.
+const RESULT_MS: u32 = 4000;
 
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
-const MENU_SETTINGS: usize = 1;
-const MENU_ENABLED: usize = 2;
+const MENU_OPEN: usize = 1;
+const MENU_SWITCH: usize = 2;
 const MENU_QUIT: usize = 3;
 
-pub struct Hold {
-    pub held: bool,
-    pub start: u64,
-    last_down: u64,
-    other_key: bool,
-    anchor: POINT,
-    dpi_scale: f32,
-    /// Mouse buttons whose "down" we swallowed; their "up" is swallowed too.
-    blocked_buttons: u8,
-}
-
-pub struct App {
-    pub hinst: HINSTANCE,
+struct Core {
     hwnd: HWND,
-    pub cfg: Config,
-    engine: GestureEngine,
-    pub hold: Hold,
-    ptp: ptp::PtpReader,
-    pub touchpad_present: bool,
-    osd: &'static mut osd::Osd,
-    pub ui: Option<ui::Ui>,
-    pub last_action: Option<(Action, u64)>,
-    kb_hook: HHOOK,
-    mouse_hook: HHOOK,
+    settings: Settings,
+    startup: bool,
+    touchpad: bool,
+    listening: bool,
+    held: bool,
+    result: Option<String>,
+    /// The last track change or play/pause, waiting for the title.
+    asked: Option<(u32, Action, u64)>,
+    icons: [HICON; 2],
     taskbar_created: u32,
-    icon_on: HICON,
-    icon_off: HICON,
-    actions: Vec<Action>,
-    frames: Vec<ptp::Frame>,
+    unsaved: bool,
+    /// The settings file could not be read. Only replace it if the user changes something.
+    unreadable: bool,
+    quitting: bool,
 }
 
 thread_local! {
-    static APP: Cell<*mut App> = const { Cell::new(std::ptr::null_mut()) };
+    static CORE: RefCell<Option<Core>> = const { RefCell::new(None) };
 }
 
-/// The single App, owned by the UI thread for the life of the process.
-pub fn state() -> Option<&'static mut App> {
-    let p = APP.with(|c| c.get());
-    if p.is_null() { None } else { Some(unsafe { &mut *p }) }
+/// Only for a moment: nothing in Windows that can call back may run inside `f`.
+fn with<R>(f: impl FnOnce(&mut Core) -> R) -> Option<R> {
+    CORE.try_with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.as_mut().map(f))).ok().flatten()
 }
 
-pub fn apply_config(app: &mut App) {
-    app.engine.configure(app.cfg.engine());
-    app.cfg.save();
-    if !app.cfg.enabled && app.hold.held {
-        end_hold(app, now_ms());
+impl Core {
+    fn model(&self) -> Model {
+        Model {
+            settings: self.settings,
+            startup: self.startup,
+            touchpad: self.touchpad,
+            listening: self.listening,
+            held: self.held,
+            result: self.result.clone(),
+        }
     }
-    update_tray(app, NIM_MODIFY);
-    ui::refresh(app);
+}
+
+// ---- Start -------------------------------------------------------------------
+
+/// Finds the VoidPad that is already running. It may have only just started.
+fn find_running() -> Option<HWND> {
+    for _ in 0..20 {
+        let hwnd = unsafe { FindWindowW(wide(MAIN_CLASS).as_ptr(), null()) };
+        if !hwnd.is_null() {
+            return Some(hwnd);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+/// Asks a running VoidPad to open its window or to quit.
+fn tell_running(quit: bool, quiet: bool) {
+    let Some(hwnd) = find_running() else { return };
+    unsafe {
+        if quit {
+            post(hwnd, WM_VP_QUIT, 0, 0);
+            // The installer wants to replace the file, so wait until it is free.
+            for _ in 0..50 {
+                if IsWindow(hwnd) == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        } else if !quiet {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            AllowSetForegroundWindow(pid);
+            post(hwnd, WM_VP_SHOW, 0, 0);
+        }
+    }
 }
 
 pub fn run() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |a: &str| args.iter().any(|x| x.eq_ignore_ascii_case(a));
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        let has = |a: &str| args.iter().any(|x| x.eq_ignore_ascii_case(a));
 
-        // One instance only. A second launch opens the first one's settings,
-        // or asks it to quit (the installer uses --quit).
-        let mutex_name = wide("Local\\VoidPad.SingleInstance");
-        let _mutex = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let other = FindWindowW(wide(MAIN_CLASS).as_ptr(), std::ptr::null());
-            if !other.is_null() {
-                if has("--quit") {
-                    PostMessageW(other, WM_VP_QUIT, 0, 0);
-                } else if !has("--tray") {
-                    PostMessageW(other, WM_VP_SHOW, 0, 0);
-                }
-            }
-            return;
+        #[cfg(feature = "devtools")]
+        if let Some(i) = args.iter().position(|a| a == "--snapshot") {
+            let token = gfx::startup();
+            snapshot::run(args.get(i + 1).map_or(".", |s| s));
+            return gfx::shutdown(token);
+        }
+
+        // One VoidPad per user is enough.
+        let mutex = CreateMutexW(null(), 0, wide(r"Local\VoidPad.SingleInstance").as_ptr());
+        let error = GetLastError();
+        if error == ERROR_ALREADY_EXISTS || (mutex.is_null() && error == ERROR_ACCESS_DENIED) {
+            return tell_running(has("--quit"), has("--tray"));
         }
         if has("--quit") {
             return;
         }
 
-        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
-        let gdip = gfx::startup();
-        let hinst = GetModuleHandleW(std::ptr::null()) as HINSTANCE;
-
-        let cls = wide(MAIN_CLASS);
-        let wc = WNDCLASSW { lpfnWndProc: Some(main_proc), hInstance: hinst, lpszClassName: cls.as_ptr(), ..std::mem::zeroed() };
+        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        let gdiplus = gfx::startup();
+        let class = wide(MAIN_CLASS);
+        let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance(), lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
         RegisterClassW(&wc);
-        ui::register(hinst);
+        let taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+        // Hidden; it owns the tray icon and hears about changes in Windows.
+        let name = wide("VoidPad");
+        let (ex, style) = (WS_EX_TOOLWINDOW, WS_OVERLAPPED);
+        let hwnd = CreateWindowExW(ex, class.as_ptr(), name.as_ptr(), style, 0, 0, 0, 0, null_mut(), null_mut(), instance(), null());
 
-        let (cfg, existed) = Config::load();
-        let mut engine = GestureEngine::default();
-        engine.configure(cfg.engine());
-
-        let osd = osd::install(Box::new(osd::Osd::new(hinst)));
-        let app = Box::new(App {
-            hinst,
-            hwnd: std::ptr::null_mut(),
-            cfg,
-            engine,
-            hold: Hold { held: false, start: 0, last_down: 0, other_key: false, anchor: POINT { x: 0, y: 0 }, dpi_scale: 1.0, blocked_buttons: 0 },
-            ptp: ptp::PtpReader::default(),
-            touchpad_present: ptp::PtpReader::present(),
-            osd,
-            ui: None,
-            last_action: None,
-            kb_hook: std::ptr::null_mut(),
-            mouse_hook: std::ptr::null_mut(),
-            taskbar_created: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
-            icon_on: load_icon(hinst, 1),
-            icon_off: load_icon(hinst, 2),
-            actions: Vec::with_capacity(8),
-            frames: Vec::with_capacity(8),
-        });
-        let app: &'static mut App = Box::leak(app);
-        APP.with(|c| c.set(app as *mut App));
-
-        // A hidden top-level window: tray owner and Raw Input target.
-        app.hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            cls.as_ptr(),
-            wide("VoidPad").as_ptr(),
-            WS_OVERLAPPED,
-            0,
-            0,
-            0,
-            0,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            hinst,
-            std::ptr::null(),
-        );
-        ptp::PtpReader::register(app.hwnd);
-        WTSRegisterSessionNotification(app.hwnd, NOTIFY_FOR_THIS_SESSION);
-        app.kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), hinst, 0);
-        app.mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), hinst, 0);
-        update_tray(app, NIM_ADD);
-
-        if !existed {
-            app.cfg.save();
-        }
-        if !has("--tray") || !existed {
-            ui::open(app);
+        let loaded = store::load();
+        let settings = loaded.settings;
+        CORE.set(Some(Core {
+            hwnd,
+            settings,
+            startup: store::starts_with_windows(),
+            touchpad: ptp::present(),
+            listening: true,
+            held: false,
+            result: None,
+            asked: None,
+            icons: load_icons(),
+            taskbar_created,
+            unsaved: loaded.first_run,
+            unreadable: loaded.unreadable,
+            quitting: false,
+        }));
+        audio::start(hwnd as isize, WM_VOLUME, input::volume_keys);
+        media::start(hwnd as isize, WM_MEDIA);
+        let listener = input::start(hwnd as isize, settings);
+        add_tray_icon();
+        save();
+        if loaded.first_run || !has("--tray") {
+            open_window();
         }
 
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
-        UnhookWindowsHookEx(app.kb_hook);
-        UnhookWindowsHookEx(app.mouse_hook);
-        update_tray(app, NIM_DELETE);
-        gfx::shutdown(gdip);
+        save();
+        input::stop();
+        WaitForSingleObject(listener.as_raw_handle() as HANDLE, 1000);
+        osd::close();
+        tray(NIM_DELETE);
+        gfx::shutdown(gdiplus);
+        DestroyWindow(hwnd);
+        CloseHandle(mutex);
+        // The other threads may be waiting for a player or a speaker.
+        std::process::exit(0);
     }
 }
 
-fn load_icon(hinst: HINSTANCE, id: u16) -> HICON {
-    unsafe {
-        let cx = GetSystemMetrics(SM_CXSMICON);
-        let cy = GetSystemMetrics(SM_CYSMICON);
-        LoadImageW(hinst, id as usize as *const u16, IMAGE_ICON, cx, cy, 0) as HICON
+// ---- The settings window ---------------------------------------------------------
+
+fn open_window() {
+    input::watch(true);
+    if let Some(m) = with(|c| c.model()) {
+        ui::open(m);
     }
 }
 
-fn copy_wide(dst: &mut [u16], s: &str) {
-    let w: Vec<u16> = s.encode_utf16().take(dst.len() - 1).collect();
-    dst[..w.len()].copy_from_slice(&w);
-    dst[w.len()] = 0;
-}
-
-fn update_tray(app: &App, op: NOTIFY_ICON_MESSAGE) {
-    unsafe {
-        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = app.hwnd;
-        nid.uID = 1;
-        if op != NIM_DELETE {
-            nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
-            nid.uCallbackMessage = WM_TRAY;
-            nid.hIcon = if app.cfg.enabled { app.icon_on } else { app.icon_off };
-            let tip = if app.cfg.enabled {
-                format!("VoidPad: hold {} and swipe", app.cfg.hold_key.label())
-            } else {
-                "VoidPad (paused)".to_string()
-            };
-            copy_wide(&mut nid.szTip, &tip);
-        }
-        Shell_NotifyIconW(op, &nid);
-        if op == NIM_ADD {
-            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            Shell_NotifyIconW(NIM_SETVERSION, &nid);
-        }
+fn refresh_window() {
+    if ui::is_open()
+        && let Some(m) = with(|c| c.model())
+    {
+        ui::set(m);
     }
 }
 
-fn tray_menu(app: &mut App, x: i32, y: i32) {
-    unsafe {
-        let m = CreatePopupMenu();
-        AppendMenuW(m, MF_STRING, MENU_SETTINGS, wide("Open VoidPad").as_ptr());
-        AppendMenuW(m, MF_STRING | if app.cfg.enabled { MF_CHECKED } else { MF_UNCHECKED }, MENU_ENABLED, wide("Enabled").as_ptr());
-        AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
-        AppendMenuW(m, MF_STRING, MENU_QUIT, wide("Quit VoidPad").as_ptr());
-        SetMenuDefaultItem(m, MENU_SETTINGS as u32, 0);
-        SetForegroundWindow(app.hwnd);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, x, y, 0, app.hwnd, std::ptr::null());
-        DestroyMenu(m);
-        match cmd as usize {
-            MENU_SETTINGS => ui::open(app),
-            MENU_ENABLED => {
-                app.cfg.enabled = !app.cfg.enabled;
-                apply_config(app);
+/// The user changed something in the window or the tray menu.
+fn changed(change: Change) {
+    match change {
+        Change::Settings(s) => {
+            let hwnd = with(|c| {
+                c.settings = s;
+                c.unreadable = false;
+                let waiting = std::mem::replace(&mut c.unsaved, true);
+                (!waiting).then_some(c.hwnd)
+            });
+            input::configure(s);
+            tray(NIM_MODIFY);
+            // Dragging the slider changes a lot in a short time.
+            if let Some(hwnd) = hwnd.flatten() {
+                unsafe { SetTimer(hwnd, TIMER_SAVE, 300, None) };
             }
-            MENU_QUIT => quit(app),
-            _ => {}
         }
+        Change::Startup(on) => {
+            let real = store::set_starts_with_windows(on);
+            with(|c| c.startup = real);
+        }
+        Change::Close => {}
     }
+    refresh_window();
 }
 
-fn quit(app: &mut App) {
-    unsafe {
-        if let Some(ui) = &app.ui {
-            DestroyWindow(ui.hwnd);
-        }
-        PostQuitMessage(0);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Hold key
-
-fn start_hold(app: &mut App, t: u64) {
-    let h = &mut app.hold;
-    h.held = true;
-    h.start = t;
-    h.last_down = t;
-    h.other_key = false;
-    unsafe {
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        h.anchor = pt;
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let (mut dx, mut dy) = (96u32, 96u32);
-        if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) < 0 {
-            dx = 96;
-        }
-        h.dpi_scale = dx as f32 / 96.0;
-        SetTimer(app.hwnd, TIMER_HOLD, 50, None);
-        PostMessageW(app.hwnd, WM_VP_HOLD, 0, 0);
-    }
-    app.engine.hold_start(t);
-}
-
-fn end_hold(app: &mut App, t: u64) {
-    if !app.hold.held {
+fn save() {
+    let Some(s) = with(|c| std::mem::take(&mut c.unsaved).then_some(c.settings)).flatten() else { return };
+    if store::save(&s) {
         return;
     }
-    app.hold.held = false;
-    app.engine.hold_end(t);
-    unsafe {
-        KillTimer(app.hwnd, TIMER_HOLD);
-        // A plain tap of Caps Lock still toggles Caps Lock.
-        if app.cfg.hold_key.swallow()
-            && !app.engine.had_activity()
-            && !app.hold.other_key
-            && t.saturating_sub(app.hold.start) < CAPS_TAP_MS
-        {
-            PostMessageW(app.hwnd, WM_VP_CAPS, 0, 0);
+    // Perhaps a virus scanner or a backup has the file open. Try again soon.
+    let hwnd = with(|c| {
+        c.unsaved = true;
+        c.hwnd
+    });
+    if let Some(hwnd) = hwnd {
+        unsafe { SetTimer(hwnd, TIMER_SAVE, 5000, None) };
+    }
+}
+
+/// The window came to the front.
+fn window_active() {
+    // The user may have switched it off in Task Manager meanwhile.
+    let startup = store::starts_with_windows();
+    let changed = with(|c| std::mem::replace(&mut c.startup, startup) != startup);
+    input::refresh_hooks();
+    if changed == Some(true) {
+        refresh_window();
+    }
+}
+
+/// The window was closed. The first time, tell where VoidPad went.
+fn window_closed() {
+    input::watch(false);
+    let first = with(|c| {
+        let first = !c.quitting && !c.settings.tray_hint_seen;
+        if first {
+            c.settings.tray_hint_seen = true;
+            c.unsaved |= !c.unreadable;
         }
-        PostMessageW(app.hwnd, WM_VP_HOLD, 0, 0);
+        first
+    });
+    save();
+    if first == Some(true) {
+        osd::show(osd::Message {
+            id: 0,
+            symbol: Symbol::Tray,
+            title: "VoidPad is still on".into(),
+            detail: "Open it from the tray, next to the clock".into(),
+            level: None,
+            stay_ms: 6000,
+        });
     }
 }
 
-fn post_actions(app: &mut App) {
-    for a in app.actions.drain(..) {
-        unsafe { PostMessageW(app.hwnd, WM_VP_ACTION, a as usize, 0) };
-    }
-}
+// ---- What gestures did ---------------------------------------------------------------
 
-fn action_from(i: usize) -> Option<Action> {
-    [Action::Prev, Action::Next, Action::PlayPause, Action::VolUp, Action::VolDown].get(i).copied()
-}
-
-fn key_input(vk: u16, up: bool) -> INPUT {
-    let mut i: INPUT = unsafe { std::mem::zeroed() };
-    i.r#type = INPUT_KEYBOARD;
-    i.Anonymous.ki = KEYBDINPUT {
-        wVk: vk,
-        wScan: 0,
-        dwFlags: KEYEVENTF_EXTENDEDKEY | if up { KEYEVENTF_KEYUP } else { 0 },
-        time: 0,
-        dwExtraInfo: MAGIC,
+/// Says it in the window and in the pill.
+fn report(result: String, message: osd::Message) {
+    let Some((hwnd, show)) = with(|c| {
+        c.result = Some(result);
+        (c.hwnd, c.settings.show_feedback)
+    }) else {
+        return;
     };
-    i
+    unsafe { SetTimer(hwnd, TIMER_RESULT, RESULT_MS, None) };
+    if show {
+        osd::show(message);
+    }
+    refresh_window();
 }
 
-fn tap_key(vk: u16, extended: bool) {
-    let mut down = key_input(vk, false);
-    let mut up = key_input(vk, true);
-    if !extended {
+fn fired(gesture: usize, id: u32) {
+    let Some(&g) = Gesture::ALL.get(gesture) else { return };
+    ui::fired(g);
+    let Some(action) = with(|c| {
+        let action = g.action(&c.settings)?;
+        c.asked = (id != 0).then_some((id, action, now_ms()));
+        Some(action)
+    })
+    .flatten() else {
+        return;
+    };
+    // The volume says something itself, once it knows the new level.
+    if id != 0 {
+        let title = action.label().to_string();
+        let symbol = Symbol::of(Some(action));
+        let message = osd::Message { id, symbol, title: title.clone(), detail: String::new(), level: None, stay_ms: 1700 };
+        report(title, message);
+    }
+}
+
+fn volume(level: usize, flags: isize) {
+    let (muted, moved) = (flags & 1 != 0, flags & 2 != 0);
+    let known = level != audio::UNKNOWN;
+    let result = match (known, muted) {
+        (true, true) if moved => format!("Volume {level}%, muted"),
+        (true, true) => "Muted".into(),
+        (true, false) => format!("Volume {level}%"),
+        (false, _) if moved => "Volume changed".into(),
+        (false, _) => "Mute switched".into(),
+    };
+    let symbol = if muted { Symbol::Muted } else { Symbol::Speaker };
+    let level = known.then_some(level as f32 / 100.0);
+    report(result.clone(), osd::Message { id: 0, symbol, title: result, detail: String::new(), level, stay_ms: 1400 });
+}
+
+fn playing(id: u32) {
+    let action = with(|c| c.asked.filter(|a| a.0 == id && now_ms().saturating_sub(a.2) < 3000)).flatten().map(|a| a.1);
+    let (Some(action), Some(now)) = (action, media::answer()) else { return };
+    let song = now.title;
+    let by = if now.artist.is_empty() { String::new() } else { format!(" by {}", now.artist) };
+    let (symbol, title, detail, result) = if action == Action::PlayPause {
+        let (symbol, word) = if now.playing { (Symbol::Play, "Playing") } else { (Symbol::Pause, "Paused") };
+        let result = if song.is_empty() { word.to_string() } else { format!("{word}: {song}{by}") };
+        (symbol, word.to_string(), song, result)
+    } else if song.is_empty() {
+        return;
+    } else {
+        let result = format!("{}: {song}{by}", action.label());
+        (Symbol::of(Some(action)), song, now.artist, result)
+    };
+    report(result, osd::Message { id, symbol, title, detail, level: None, stay_ms: 1700 });
+}
+
+// ---- The tray icon ------------------------------------------------------------------------
+
+/// In the size the taskbar shows them.
+fn load_icons() -> [HICON; 2] {
+    unsafe {
+        let taskbar = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
+        let dpi = if taskbar.is_null() { GetDpiForSystem() } else { GetDpiForWindow(taskbar) };
+        let size = GetSystemMetricsForDpi(SM_CXSMICON, dpi.max(96));
+        [1usize, 2].map(|id| LoadImageW(instance(), id as _, IMAGE_ICON, size, size, 0) as HICON)
+    }
+}
+
+fn tray(what: NOTIFY_ICON_MESSAGE) -> bool {
+    let Some((hwnd, icon, tip)) = with(|c| {
+        let s = &c.settings;
+        let tip = if s.enabled { format!("VoidPad: hold {} and swipe", s.hold_key.label()) } else { "VoidPad: gestures are off".into() };
+        (c.hwnd, c.icons[!s.enabled as usize], tip)
+    }) else {
+        return false;
+    };
+    unsafe {
+        let mut n: NOTIFYICONDATAW = std::mem::zeroed();
+        n.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        n.hWnd = hwnd;
+        n.uID = 1;
+        n.uCallbackMessage = WM_TRAY;
+        n.hIcon = icon;
+        n.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        if matches!(what, NIM_ADD | NIM_MODIFY) {
+            n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+            for (to, from) in n.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
+                *to = from;
+            }
+        }
+        Shell_NotifyIconW(what, &n) != 0
+    }
+}
+
+/// While Windows starts, the taskbar may not be ready yet.
+fn add_tray_icon() {
+    let there = tray(NIM_ADD) || tray(NIM_MODIFY);
+    if there {
+        tray(NIM_SETVERSION);
+    }
+    if let Some(hwnd) = with(|c| c.hwnd) {
         unsafe {
-            down.Anonymous.ki.dwFlags &= !KEYEVENTF_EXTENDEDKEY;
-            up.Anonymous.ki.dwFlags &= !KEYEVENTF_EXTENDEDKEY;
+            if there {
+                KillTimer(hwnd, TIMER_TRAY);
+            } else {
+                SetTimer(hwnd, TIMER_TRAY, 2000, None);
+            }
         }
     }
-    let inputs = [down, up];
-    unsafe { SendInput(2, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
 }
 
-fn perform(app: &mut App, a: Action) {
-    // Releasing Alt after using it alone would open an app's menu bar;
-    // an unused key in between stops that.
-    if app.hold.held && app.cfg.hold_key.is_alt() {
-        tap_key(0xE8, false);
+fn reload_icons() {
+    let new = load_icons();
+    let old = with(|c| std::mem::replace(&mut c.icons, new));
+    tray(NIM_MODIFY);
+    for icon in old.into_iter().flatten() {
+        unsafe { DestroyIcon(icon) };
     }
-    let vk = match a {
-        Action::Prev => VK_MEDIA_PREV_TRACK,
-        Action::Next => VK_MEDIA_NEXT_TRACK,
-        Action::PlayPause => VK_MEDIA_PLAY_PAUSE,
-        Action::VolUp => VK_VOLUME_UP,
-        Action::VolDown => VK_VOLUME_DOWN,
+}
+
+fn tray_menu(x: i32, y: i32) {
+    let Some((hwnd, on)) = with(|c| (c.hwnd, c.settings.enabled)) else { return };
+    let picked = unsafe {
+        let menu = CreatePopupMenu();
+        let add = |id, text: &str| AppendMenuW(menu, MF_STRING, id, wide(text).as_ptr());
+        add(MENU_OPEN, "Open VoidPad");
+        add(MENU_SWITCH, if on { "Turn off gestures" } else { "Turn on gestures" });
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        add(MENU_QUIT, "Quit VoidPad");
+        SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
+        // Without this, the menu would stay open when the user clicks elsewhere.
+        SetForegroundWindow(hwnd);
+        let side = if GetSystemMetrics(SM_MENUDROPALIGNMENT) != 0 { TPM_RIGHTALIGN } else { TPM_LEFTALIGN };
+        let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | side, x, y, 0, hwnd, null());
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        picked as usize
     };
-    tap_key(vk, true);
-    app.last_action = Some((a, now_ms()));
-    if app.cfg.show_osd {
-        app.osd.show(a);
-    }
-    ui::refresh(app);
-}
-
-// ---------------------------------------------------------------------------
-// Hooks
-
-unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        if code == HC_ACTION as i32 {
-            if let Some(app) = state() {
-                let k = &*(lp as *const KBDLLHOOKSTRUCT);
-                if k.dwExtraInfo != MAGIC && app.cfg.enabled {
-                    let msg = wp as u32;
-                    let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-                    let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-                    let hk = app.cfg.hold_key;
-                    if k.vkCode == hk.vk() {
-                        let t = now_ms();
-                        if down {
-                            if app.hold.held {
-                                app.hold.last_down = t; // auto-repeat
-                            } else {
-                                start_hold(app, t);
-                            }
-                        } else if up {
-                            end_hold(app, t);
-                        }
-                        if hk.swallow() {
-                            return 1;
-                        }
-                    } else if app.hold.held && down {
-                        app.hold.other_key = true;
-                    }
-                }
+    match picked {
+        MENU_OPEN => open_window(),
+        MENU_SWITCH => {
+            // It may have changed while the menu was open.
+            if let Some(s) = with(|c| Settings { enabled: !on, ..c.settings }) {
+                changed(Change::Settings(s));
             }
         }
-        CallNextHookEx(std::ptr::null_mut(), code, wp, lp)
+        MENU_QUIT => quit(),
+        _ => {
+            tray(NIM_SETFOCUS);
+        }
     }
 }
 
-unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        if code == HC_ACTION as i32 {
-            if let Some(app) = state() {
-                let m = &*(lp as *const MSLLHOOKSTRUCT);
-                let msg = wp as u32;
-                if m.flags & LLMHF_INJECTED == 0 {
-                    // Swallow the matching "up" of any button press we swallowed.
-                    let up_bit = match msg {
-                        WM_LBUTTONUP => 1,
-                        WM_RBUTTONUP => 2,
-                        WM_MBUTTONUP => 4,
-                        _ => 0,
-                    };
-                    if up_bit != 0 && app.hold.blocked_buttons & up_bit != 0 {
-                        app.hold.blocked_buttons &= !up_bit;
-                        return 1;
-                    }
-                    if app.hold.held && app.cfg.enabled {
-                        let t = now_ms();
-                        let mut swallow = false;
-                        match msg {
-                            WM_MOUSEMOVE => {
-                                let dx = m.pt.x - app.hold.anchor.x;
-                                let dy = m.pt.y - app.hold.anchor.y;
-                                if app.cfg.freeze_pointer {
-                                    swallow = true; // the cursor stays at the anchor
-                                } else {
-                                    app.hold.anchor = m.pt;
-                                }
-                                app.engine.pointer_move(t, dx, dy, app.hold.dpi_scale, &mut app.actions);
-                            }
-                            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
-                                app.hold.blocked_buttons |= match msg {
-                                    WM_LBUTTONDOWN => 1,
-                                    WM_RBUTTONDOWN => 2,
-                                    _ => 4,
-                                };
-                                app.engine.click(t, &mut app.actions);
-                                swallow = true;
-                            }
-                            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                                let delta = ((m.mouseData >> 16) & 0xFFFF) as u16 as i16 as i32;
-                                app.engine.wheel(t, delta, msg == WM_MOUSEHWHEEL, &mut app.actions);
-                                swallow = true;
-                            }
-                            _ => {}
-                        }
-                        post_actions(app);
-                        if swallow {
-                            return 1;
-                        }
-                    }
-                }
-            }
-        }
-        CallNextHookEx(std::ptr::null_mut(), code, wp, lp)
-    }
+fn quit() {
+    with(|c| c.quitting = true);
+    ui::close();
+    unsafe { PostQuitMessage(0) };
 }
 
-// ---------------------------------------------------------------------------
-// Main window
+// ---- Messages ------------------------------------------------------------------------------
 
-unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        let Some(app) = state() else { return DefWindowProcW(hwnd, msg, wp, lp) };
-        match msg {
-            WM_INPUT => {
-                app.ptp.handle(lp as HRAWINPUT, &mut app.frames);
-                if !app.frames.is_empty() {
-                    let t = now_ms();
-                    for f in app.frames.drain(..) {
-                        app.engine.touch_frame(t, f.contacts, f.x, f.y, &mut app.actions);
-                    }
-                    let acts: Vec<Action> = app.actions.drain(..).collect();
-                    for a in acts {
-                        perform(app, a);
-                    }
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        input::UI_HOLD => {
+            let held = wp == 1;
+            with(|c| {
+                c.held = held;
+                if held {
+                    c.result = None;
                 }
-                DefWindowProcW(hwnd, msg, wp, lp)
+            });
+            if !held {
+                ui::released();
             }
-            WM_INPUT_DEVICE_CHANGE => {
-                // Let a burst of device changes settle before re-checking.
-                SetTimer(hwnd, TIMER_DEVICES, 500, None);
-                0
+            refresh_window();
+        }
+        input::UI_FIRED => fired(wp, lp as u32),
+        input::UI_LIVE => {
+            if let Some(f) = input::live_frame() {
+                ui::frame(f);
             }
-            WM_TIMER => {
-                if wp == TIMER_HOLD {
-                    let t = now_ms();
-                    app.engine.tick(t, &mut app.actions);
-                    let acts: Vec<Action> = app.actions.drain(..).collect();
-                    for a in acts {
-                        perform(app, a);
-                    }
-                    // Watchdog: never stay "held" if the key-up was missed
-                    // (for example when the secure desktop took the keyboard).
-                    let hk = app.cfg.hold_key;
-                    let released = if hk.swallow() {
-                        t.saturating_sub(app.hold.last_down) > CAPS_WATCHDOG_MS
-                    } else {
-                        (GetAsyncKeyState(hk.vk() as i32) as u16 & 0x8000) == 0
-                    };
-                    if app.hold.held && released {
-                        app.hold.other_key = true; // never re-send Caps Lock here
-                        end_hold(app, t);
-                    }
-                } else if wp == TIMER_DEVICES {
-                    KillTimer(hwnd, TIMER_DEVICES);
-                    app.ptp.reset();
-                    app.touchpad_present = ptp::PtpReader::present();
-                    ui::refresh(app);
+        }
+        input::UI_TOUCHPAD => {
+            with(|c| c.touchpad = wp == 1);
+            refresh_window();
+        }
+        input::UI_LISTENING => {
+            if with(|c| std::mem::replace(&mut c.listening, wp == 1) != (wp == 1)) == Some(true) {
+                refresh_window();
+            }
+        }
+        WM_VOLUME => volume(wp, lp),
+        WM_MEDIA => playing(wp as u32),
+        WM_VP_SHOW => open_window(),
+        WM_VP_QUIT => quit(),
+        WM_TIMER => {
+            unsafe { KillTimer(hwnd, wp) };
+            match wp {
+                TIMER_RESULT => {
+                    with(|c| c.result = None);
+                    refresh_window();
                 }
-                0
+                TIMER_SAVE => save(),
+                TIMER_TRAY => add_tray_icon(),
+                _ => {}
             }
-            WM_VP_ACTION => {
-                if let Some(a) = action_from(wp) {
-                    perform(app, a);
-                }
-                0
+        }
+        WM_TRAY => {
+            let (x, y) = ((wp & 0xFFFF) as i16 as i32, ((wp >> 16) & 0xFFFF) as i16 as i32);
+            match (lp & 0xFFFF) as u32 {
+                WM_CONTEXTMENU => tray_menu(x, y),
+                NIN_SELECT | NIN_KEYSELECT => open_window(),
+                _ => {}
             }
-            WM_VP_CAPS => {
-                tap_key(VK_CAPITAL, false);
-                0
+        }
+        WM_ENDSESSION if wp != 0 => {
+            save();
+            tray(NIM_DELETE);
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED => reload_icons(),
+        _ => {
+            // Explorer restarted and forgot the icon.
+            if msg != 0 && with(|c| c.taskbar_created) == Some(msg) {
+                reload_icons();
+                add_tray_icon();
+            } else {
+                return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
             }
-            WM_VP_HOLD => {
-                ui::refresh(app);
-                0
-            }
-            WM_VP_SHOW => {
-                ui::open(app);
-                0
-            }
-            WM_VP_QUIT => {
-                quit(app);
-                0
-            }
-            WM_TRAY => {
-                let event = (lp & 0xFFFF) as u32;
-                let x = (wp & 0xFFFF) as i16 as i32;
-                let y = ((wp >> 16) & 0xFFFF) as i16 as i32;
-                match event {
-                    WM_CONTEXTMENU => tray_menu(app, x, y),
-                    NIN_SELECT | NIN_KEYSELECT => ui::open(app),
-                    WM_LBUTTONDBLCLK => ui::open(app),
-                    _ => {}
-                }
-                0
-            }
-            WM_WTSSESSION_CHANGE => {
-                if wp as u32 == WTS_SESSION_LOCK {
-                    app.hold.other_key = true;
-                    end_hold(app, now_ms());
-                }
-                0
-            }
-            WM_ENDSESSION => {
-                if wp != 0 {
-                    update_tray(app, NIM_DELETE);
-                }
-                0
-            }
-            _ if msg == app.taskbar_created && msg != 0 => {
-                // Explorer restarted: put the tray icon back.
-                update_tray(app, NIM_ADD);
-                0
-            }
-            _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
+    0
 }

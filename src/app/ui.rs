@@ -1,619 +1,584 @@
-//! The settings window. Everything is custom drawn with GDI+ in a dark theme
-//! that matches Windows 11; changes save as soon as they are made.
+//! The settings window: passes input to the `View`, draws it, and keeps screen
+//! readers up to date.
+//!
+//! The window's state is in a RefCell. It is only borrowed for a moment and never
+//! while calling something in Windows that can send this window a message.
 
-use super::config::{self, HoldKey};
-use super::gfx::{self, Align, Canvas, Font, argb, rgb};
-use super::util::{now_ms, wide};
-use super::{state, App};
+use super::gfx::{self, Bitmap, Text};
+use super::util::{instance, now_ms, size_of_rect, wide};
+use super::{a11y, paint, system};
+use crate::gesture::Gesture;
+use crate::live::{Live, PadFrame};
+use crate::settings::{SENSITIVITY_MAX, SENSITIVITY_MIN};
+use crate::theme::Theme;
+use crate::view::*;
+use std::cell::RefCell;
+use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-pub const CLASS: &str = "VoidPadSettings";
-const TIMER_REFRESH: usize = 1;
+const CLASS: &str = "VoidPadSettings";
+const STYLE: WINDOW_STYLE = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+const TIMER_LIVE: usize = 1;
+/// A screen reader wants something done.
+const WM_A11Y: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const ID_STATUS: i32 = 100;
+const ID_MENU: i32 = 200;
 
-// Logical layout (96 DPI)
-const W: f32 = 760.0;
-const H: f32 = 460.0;
-const PAD: f32 = 24.0;
-const COL: f32 = (W - PAD * 3.0) / 2.0;
-const RX: f32 = PAD * 2.0 + COL;
-
-// Palette
-const BG: u32 = rgb(0x121317);
-const CARD: u32 = rgb(0x1A1C21);
-const CARD_LINE: u32 = rgb(0x262931);
-const TEXT: u32 = rgb(0xF2F3F5);
-const TEXT2: u32 = rgb(0x9EA3AD);
-const TEXT3: u32 = rgb(0x6F747E);
-const ACCENT: u32 = rgb(0x8C7BFF);
-const ACCENT2: u32 = rgb(0x6EE7F2);
-const CHIP: u32 = rgb(0x1E2026);
-const CHIP_HOVER: u32 = rgb(0x272A31);
-const CHIP_LINE: u32 = rgb(0x2D3038);
-const OK: u32 = rgb(0x45D483);
-const WARN: u32 = rgb(0xF5B544);
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Hit {
-    Master,
-    Chip(usize),
-    Volume,
-    Slider,
-    Reverse,
-    Freeze,
-    Feedback,
-    Startup,
-}
-
-#[derive(Clone, Copy)]
-struct R {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-}
-
-impl R {
-    fn contains(&self, x: f32, y: f32) -> bool {
-        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
-    }
-}
-
-fn r(x: f32, y: f32, w: f32, h: f32) -> R {
-    R { x, y, w, h }
-}
-
-// Row geometry shared by paint and hit testing.
-const CHIP_Y: f32 = 112.0;
-const CHIP_H: f32 = 36.0;
-const CHIP_GAP: f32 = 8.0;
-const GEST_Y: f32 = 230.0;
-const GEST_ROW: f32 = 46.0;
-const SET_Y: f32 = 112.0;
-const SLIDER_H: f32 = 72.0;
-const TOG_ROW: f32 = 46.0;
-const FOOT_Y: f32 = 392.0;
-
-fn chip_rect(i: usize) -> R {
-    let cw = (COL - CHIP_GAP * 2.0) / 3.0;
-    let (cx, cy) = (i % 3, i / 3);
-    r(PAD + cx as f32 * (cw + CHIP_GAP), CHIP_Y + cy as f32 * (CHIP_H + CHIP_GAP), cw, CHIP_H)
-}
-
-fn switch_rect_in_row(row: R) -> R {
-    r(row.x + row.w - 16.0 - 40.0, row.y + (row.h - 22.0) / 2.0, 40.0, 22.0)
-}
-
-fn gesture_row(i: usize) -> R {
-    r(PAD, GEST_Y + i as f32 * GEST_ROW, COL, GEST_ROW)
-}
-
-fn slider_track() -> R {
-    r(RX + 16.0, SET_Y + 50.0, COL - 32.0, 4.0)
-}
-
-fn toggle_row(i: usize) -> R {
-    r(RX, SET_Y + SLIDER_H + i as f32 * TOG_ROW, COL, TOG_ROW)
-}
-
-const TOGGLES: [(Hit, &str); 4] = [
-    (Hit::Reverse, "Reverse swipe direction"),
-    (Hit::Freeze, "Freeze pointer while holding"),
-    (Hit::Feedback, "Show on-screen feedback"),
-    (Hit::Startup, "Start with Windows"),
-];
-
-fn master_rect() -> R {
-    r(W - PAD - 44.0, 34.0, 44.0, 24.0)
-}
-
-fn hit_test(x: f32, y: f32) -> Option<Hit> {
-    if master_rect().contains(x, y) {
-        return Some(Hit::Master);
-    }
-    for i in 0..HoldKey::ALL.len() {
-        if chip_rect(i).contains(x, y) {
-            return Some(Hit::Chip(i));
-        }
-    }
-    if gesture_row(2).contains(x, y) {
-        return Some(Hit::Volume);
-    }
-    let t = slider_track();
-    if r(t.x - 10.0, t.y - 14.0, t.w + 20.0, t.h + 28.0).contains(x, y) {
-        return Some(Hit::Slider);
-    }
-    for (i, (h, _)) in TOGGLES.iter().enumerate() {
-        if toggle_row(i).contains(x, y) {
-            return Some(*h);
-        }
-    }
-    None
-}
-
-pub struct Ui {
-    pub hwnd: HWND,
-    scale: f32,
-    hover: Option<Hit>,
-    dragging: bool,
+struct Window {
+    hwnd: HWND,
+    view: View,
+    live: Live,
+    theme: Theme,
+    text: Text,
+    /// The part that rarely changes, and what it was drawn for.
+    background: Option<(Bitmap, (Theme, bool))>,
+    back: Option<Bitmap>,
+    /// Windows will tell when the pointer leaves.
     tracking: bool,
-    startup: bool,
+    /// The live timer is running.
+    ticking: bool,
+    a11y: Option<a11y::Accessible>,
 }
 
-pub fn register(hinst: HINSTANCE) {
+thread_local! {
+    static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut Window) -> R) -> Option<R> {
+    // `try_`: messages can still arrive while the thread ends or the state is in use.
+    WINDOW.try_with(|w| w.try_borrow_mut().ok().and_then(|mut w| w.as_mut().map(f))).ok().flatten()
+}
+
+pub fn is_open() -> bool {
+    with(|_| ()).is_some()
+}
+
+// ---- Opening and changing ------------------------------------------------------
+
+fn register() {
     unsafe {
-        let cls = wide(CLASS);
+        let class = wide(CLASS);
+        let icon = |w, h| LoadImageW(instance(), 1 as _, IMAGE_ICON, GetSystemMetrics(w), GetSystemMetrics(h), 0) as HICON;
         let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wnd_proc),
-            hInstance: hinst,
-            hIcon: LoadImageW(hinst, 1 as _, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE) as HICON,
-            hIconSm: LoadImageW(hinst, 1 as _, IMAGE_ICON, 16, 16, 0) as HICON,
-            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-            hbrBackground: std::ptr::null_mut(),
-            lpszClassName: cls.as_ptr(),
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(proc),
+            hInstance: instance(),
+            hIcon: icon(SM_CXICON, SM_CYICON),
+            hIconSm: icon(SM_CXSMICON, SM_CYSMICON),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: class.as_ptr(),
             ..std::mem::zeroed()
         };
-        RegisterClassExW(&wc);
+        RegisterClassExW(&wc); // fails harmlessly the second time
     }
 }
 
-const STYLE: WINDOW_STYLE = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-
-fn outer_size(dpi: u32) -> (i32, i32) {
-    let s = dpi as f32 / 96.0;
-    let mut rc = RECT { left: 0, top: 0, right: (W * s).round() as i32, bottom: (H * s).round() as i32 };
-    unsafe { AdjustWindowRectExForDpi(&mut rc, STYLE, 0, 0, dpi) };
-    (rc.right - rc.left, rc.bottom - rc.top)
+/// Outer size for the given scale, and the scale that fits the screen.
+fn fit(s: system::Screen) -> (f32, i32, i32) {
+    let outer = |scale: f32| {
+        let mut r = RECT { left: 0, top: 0, right: (WIDTH * scale).round() as i32, bottom: (HEIGHT * scale).round() as i32 };
+        unsafe { AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, s.dpi) };
+        size_of_rect(&r)
+    };
+    let (room_w, room_h) = size_of_rect(&s.work);
+    let (frame_w, frame_h) = {
+        let (w, h) = outer(1.0);
+        (w as f32 - WIDTH, h as f32 - HEIGHT)
+    };
+    let most = ((room_w as f32 - frame_w) / WIDTH).min((room_h as f32 - frame_h) / HEIGHT);
+    let scale = s.scale.min(most).max(0.75);
+    let (w, h) = outer(scale);
+    (scale, w, h)
 }
 
-/// Opens the settings window, or brings the open one to the front.
-pub fn open(app: &mut App) {
-    unsafe {
-        if let Some(ui) = &app.ui {
-            if IsIconic(ui.hwnd) != 0 {
-                ShowWindow(ui.hwnd, SW_RESTORE);
+/// Opens the window, or brings the open one to the front.
+pub fn open(model: Model) {
+    if let Some(hwnd) = with(|w| w.hwnd) {
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
             }
-            SetForegroundWindow(ui.hwnd);
-            return;
+            SetForegroundWindow(hwnd);
         }
-        // Centre on the monitor with the cursor.
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi: MONITORINFO = std::mem::zeroed();
-        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(mon, &mut mi);
-        let (mut dx, mut dy) = (96u32, 96u32);
-        if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) < 0 {
-            dx = 96;
-        }
-        let (w, h) = outer_size(dx);
-        let wa = mi.rcWork;
-        let x = wa.left + ((wa.right - wa.left - w) / 2).max(0);
-        let y = wa.top + ((wa.bottom - wa.top - h) / 2).max(0);
-        let title = wide("VoidPad");
-        let cls = wide(CLASS);
-        let hwnd = CreateWindowExW(
-            0,
-            cls.as_ptr(),
-            title.as_ptr(),
-            STYLE,
-            x,
-            y,
-            w,
-            h,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            app.hinst,
-            std::ptr::null(),
-        );
-        if hwnd.is_null() {
-            return;
-        }
-        // Dark title bar (Windows 10 2004+) and matching caption colour (Windows 11).
-        let dark: i32 = 1;
-        DwmSetWindowAttribute(hwnd, 20, &dark as *const _ as *const _, 4);
-        let caption: u32 = 0x0017_1312; // COLORREF is 0x00BBGGRR
-        DwmSetWindowAttribute(hwnd, 35, &caption as *const _ as *const _, 4);
-        let ui = Ui {
-            hwnd,
-            scale: GetDpiForWindow(hwnd).max(96) as f32 / 96.0,
-            hover: None,
-            dragging: false,
-            tracking: false,
-            startup: config::start_with_windows(),
-        };
-        app.ui = Some(ui);
-        // The window may have been created on another monitor's DPI.
-        let dpi = GetDpiForWindow(hwnd).max(96);
-        let (w2, h2) = outer_size(dpi);
-        if (w2, h2) != (w, h) {
-            SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, w2, h2, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        SetTimer(hwnd, TIMER_REFRESH, 1000, None);
+        return;
+    }
+    register();
+    let screen = system::screen_at_cursor();
+    let (scale, w, h) = fit(screen);
+    let (room_w, room_h) = size_of_rect(&screen.work);
+    let (x, y) = (screen.work.left + ((room_w - w) / 2).max(0), screen.work.top + ((room_h - h) / 2).max(0));
+    let hwnd = unsafe {
+        let (class, title) = (wide(CLASS), wide("VoidPad"));
+        CreateWindowExW(0, class.as_ptr(), title.as_ptr(), STYLE, x, y, w, h, null_mut(), null_mut(), instance(), null())
+    };
+    if hwnd.is_null() {
+        return;
+    }
+    let text = Text::new(scale, false);
+    let mut live = Live::new(system::animations());
+    let view = View::new(model, &text);
+    for c in Control::ALL {
+        live.switch(0, c, view.model.is_on(c), true);
+    }
+    let mut window = Window {
+        hwnd,
+        view,
+        live,
+        theme: system::theme(),
+        text,
+        background: None,
+        back: None,
+        tracking: false,
+        ticking: false,
+        a11y: None,
+    };
+    window.a11y = Some(a11y::Accessible::new(windows::Win32::Foundation::HWND(hwnd as _), WM_A11Y, window.snapshot()));
+    let theme = window.theme;
+    WINDOW.set(Some(window));
+    title_bar(hwnd, &theme);
+    rescale(hwnd, None);
+    unsafe {
         ShowWindow(hwnd, SW_SHOWNORMAL);
         SetForegroundWindow(hwnd);
     }
 }
 
-pub fn refresh(app: &App) {
-    if let Some(ui) = &app.ui {
-        unsafe { InvalidateRect(ui.hwnd, std::ptr::null(), 0) };
+pub fn close() {
+    if let Some(hwnd) = with(|w| w.hwnd) {
+        unsafe { DestroyWindow(hwnd) };
     }
 }
 
-fn sensitivity_word(s: u8) -> &'static str {
-    match s {
-        1..=3 => "Relaxed",
-        4..=7 => "Balanced",
-        _ => "Light touch",
+/// Shows new facts.
+pub fn set(model: Model) {
+    update(|w| {
+        w.view.model = model;
+        None
+    });
+}
+
+/// Fingers moved on the pad.
+pub fn frame(f: PadFrame) {
+    animate(|w, now| w.live.frame(now, f));
+}
+
+pub fn released() {
+    animate(|w, now| w.live.release(now));
+}
+
+pub fn fired(g: Gesture) {
+    animate(|w, now| w.live.fired(now, g));
+}
+
+fn animate(f: impl FnOnce(&mut Window, u64)) {
+    let hwnd = with(|w| {
+        f(w, now_ms());
+        w.start_ticking()
+    });
+    if let Some(hwnd) = hwnd.flatten() {
+        unsafe { SetTimer(hwnd, TIMER_LIVE, 15, None) };
     }
 }
 
-fn draw_switch(c: &Canvas, rr: R, s: f32, on: bool, hover: bool) {
-    let (x, y, w, h) = (rr.x * s, rr.y * s, rr.w * s, rr.h * s);
-    if on {
-        c.fill_rrect(x, y, w, h, h / 2.0, if hover { gfx::mix(ACCENT, rgb(0xFFFFFF), 0.12) } else { ACCENT });
-        c.fill_circle(x + w - h / 2.0, y + h / 2.0, h / 2.0 - 3.0 * s, rgb(0xFFFFFF));
-    } else {
-        c.fill_rrect(x, y, w, h, h / 2.0, if hover { rgb(0x30333B) } else { rgb(0x24262D) });
-        c.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, h / 2.0, rgb(0x3A3E48), 1.0);
-        c.fill_circle(x + h / 2.0, y + h / 2.0, h / 2.0 - 4.0 * s, rgb(0xA3A8B2));
-    }
-}
-
-fn paint(app: &App, ui: &Ui, hdc: HDC, cw: i32, ch: i32) {
-    let s = ui.scale;
-    let cfg = &app.cfg;
-    let Some(c) = Canvas::from_hdc(hdc, true) else { return };
-    c.clear(BG);
-
-    let fams = ["Segoe UI Variable Text", "Segoe UI", "Tahoma", "Arial"];
-    let semi = ["Segoe UI Variable Text Semibold", "Segoe UI Semibold", "Segoe UI", "Tahoma", "Arial"];
-    let disp = ["Segoe UI Variable Display Semib", "Segoe UI Semibold", "Segoe UI", "Tahoma", "Arial"];
-    let (Some(f_title), Some(f_body), Some(f_body_semi), Some(f_small), Some(f_label)) = (
-        Font::new(&disp, 24.0 * s, false),
-        Font::new(&fams, 14.0 * s, false),
-        Font::new(&semi, 14.0 * s, false),
-        Font::new(&fams, 12.5 * s, false),
-        Font::new(&semi, 11.5 * s, false),
-    ) else {
-        return;
-    };
-    let t = |txt: &str, f: &Font, x: f32, y: f32, w: f32, h: f32, col: u32, a: Align| c.text(txt, f, x * s, y * s, w * s, h * s, col, a);
-    let card = |rr: R| {
-        c.fill_rrect(rr.x * s, rr.y * s, rr.w * s, rr.h * s, 14.0 * s, CARD);
-        c.stroke_rrect(rr.x * s + 0.5, rr.y * s + 0.5, rr.w * s - 1.0, rr.h * s - 1.0, 14.0 * s, CARD_LINE, 1.0);
-    };
-    let divider = |x: f32, y: f32, w: f32| c.rect(x * s, y * s, w * s, (1.0 * s).max(1.0), CARD_LINE);
-
-    // Header
-    gfx::logo(&c, PAD * s, 22.0 * s, 48.0 * s);
-    t("VoidPad", &f_title, PAD + 62.0, 20.0, 300.0, 32.0, TEXT, Align::Near);
-    t(
-        &format!("Hold {} and use your touchpad to control music.", cfg.hold_key.label()),
-        &f_small,
-        PAD + 62.0,
-        50.0,
-        460.0,
-        20.0,
-        TEXT2,
-        Align::Near,
-    );
-    let m = master_rect();
-    t(if cfg.enabled { "On" } else { "Paused" }, &f_body_semi, m.x - 90.0, m.y, 80.0, m.h, if cfg.enabled { TEXT } else { WARN }, Align::Far);
-    draw_switch(&c, m, s, cfg.enabled, ui.hover == Some(Hit::Master));
-
-    // ---- Left column: hold key ----
-    t("HOLD KEY", &f_label, PAD + 2.0, 86.0, 200.0, 18.0, TEXT3, Align::Near);
-    for (i, k) in HoldKey::ALL.iter().enumerate() {
-        let rr = chip_rect(i);
-        let sel = *k == cfg.hold_key;
-        let hov = ui.hover == Some(Hit::Chip(i));
-        let (x, y, w, h) = (rr.x * s, rr.y * s, rr.w * s, rr.h * s);
-        if sel {
-            c.fill_rrect(x, y, w, h, 10.0 * s, rgb(0xF4F4F6));
-            t(k.label(), &f_body_semi, rr.x, rr.y, rr.w, rr.h, rgb(0x121317), Align::Center);
-        } else {
-            c.fill_rrect(x, y, w, h, 10.0 * s, if hov { CHIP_HOVER } else { CHIP });
-            c.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 10.0 * s, CHIP_LINE, 1.0);
-            t(k.label(), &f_body, rr.x, rr.y, rr.w, rr.h, rgb(0xD6D9DF), Align::Center);
+/// Changes something, then does everything that has to follow: layout,
+/// animation, painting, screen readers, and saving.
+fn update(f: impl FnOnce(&mut Window) -> Option<Change>) {
+    let done = with(|w| {
+        let sensitivity = w.view.model.settings.sensitivity;
+        let change = f(w);
+        w.view.arrange(&w.text);
+        let now = now_ms();
+        for c in Control::ALL {
+            w.live.switch(now, c, w.view.model.is_on(c), false);
         }
-    }
-
-    // ---- Left column: gestures ----
-    t("GESTURES", &f_label, PAD + 2.0, GEST_Y - 26.0, 200.0, 18.0, TEXT3, Align::Near);
-    card(r(PAD, GEST_Y, COL, GEST_ROW * 3.0));
-    let rows: [(&str, &str); 3] = [
-        ("Swipe left or right", if cfg.invert { "Next · Previous" } else { "Previous · Next" }),
-        ("Tap or click", "Play / Pause"),
-        ("Swipe up or down", ""),
-    ];
-    for (i, (what, does)) in rows.iter().enumerate() {
-        let rr = gesture_row(i);
-        if i > 0 {
-            divider(rr.x + 16.0, rr.y, rr.w - 32.0);
+        if w.view.model.settings.sensitivity != sensitivity {
+            w.live.measure(now);
         }
-        let (ix, iy, isz) = ((rr.x + 16.0) * s, (rr.y + 9.0) * s, 28.0 * s);
-        c.fill_rrect(ix, iy, isz, isz, 8.0 * s, rgb(0x262833));
-        let (gx, gy, gs) = (ix + isz / 2.0, iy + isz / 2.0, isz * 0.5);
-        match i {
-            0 => {
-                gfx::glyph_prev(&c, gx - gs * 0.36, gy, gs * 0.75, ACCENT);
-                gfx::glyph_next(&c, gx + gs * 0.36, gy, gs * 0.75, ACCENT);
-            }
-            1 => gfx::glyph_play_pause(&c, gx, gy, gs, ACCENT),
-            _ => gfx::glyph_volume(&c, gx, gy, gs, ACCENT, true),
-        }
-        t(what, &f_body, rr.x + 56.0, rr.y, 180.0, rr.h, TEXT, Align::Near);
-        if i < 2 {
-            t(does, &f_body_semi, rr.x + rr.w - 196.0, rr.y, 180.0, rr.h, TEXT2, Align::Far);
-        } else {
-            t("Volume", &f_body_semi, rr.x + rr.w - 196.0 - 56.0, rr.y, 180.0, rr.h, TEXT2, Align::Far);
-            draw_switch(&c, switch_rect_in_row(rr), s, cfg.volume_gesture, ui.hover == Some(Hit::Volume));
-        }
-    }
-
-    // ---- Right column: settings ----
-    t("SETTINGS", &f_label, RX + 2.0, 86.0, 200.0, 18.0, TEXT3, Align::Near);
-    card(r(RX, SET_Y, COL, SLIDER_H + TOG_ROW * 4.0));
-    t("Sensitivity", &f_body, RX + 16.0, SET_Y + 10.0, 160.0, 26.0, TEXT, Align::Near);
-    t(
-        &format!("{} · {}", sensitivity_word(cfg.sensitivity), cfg.sensitivity),
-        &f_body_semi,
-        RX + COL - 216.0,
-        SET_Y + 10.0,
-        200.0,
-        26.0,
-        TEXT2,
-        Align::Far,
-    );
-    let tr = slider_track();
-    let frac = (cfg.sensitivity - 1) as f32 / 9.0;
-    c.fill_rrect(tr.x * s, tr.y * s, tr.w * s, tr.h * s, 2.0 * s, rgb(0x2B2E36));
-    c.fill_rrect_gradient(tr.x * s, tr.y * s, (tr.w * frac).max(tr.h) * s, tr.h * s, 2.0 * s, ACCENT, ACCENT2, true);
-    for k in 0..10 {
-        let tx = tr.x + tr.w * k as f32 / 9.0;
-        c.fill_circle(tx * s, (tr.y + tr.h / 2.0) * s, 1.4 * s, if (k as f32) / 9.0 <= frac { argb(120, 255, 255, 255) } else { rgb(0x3A3E48) });
-    }
-    let kx = tr.x + tr.w * frac;
-    let ky = tr.y + tr.h / 2.0;
-    let kr = if ui.dragging || ui.hover == Some(Hit::Slider) { 9.0 } else { 8.0 };
-    c.fill_circle(kx * s, (ky + 1.0) * s, (kr + 1.0) * s, argb(70, 0, 0, 0));
-    c.fill_circle(kx * s, ky * s, kr * s, rgb(0xFFFFFF));
-
-    for (i, (h, label)) in TOGGLES.iter().enumerate() {
-        let rr = toggle_row(i);
-        divider(rr.x + 16.0, rr.y, rr.w - 32.0);
-        t(label, &f_body, rr.x + 16.0, rr.y, rr.w - 90.0, rr.h, TEXT, Align::Near);
-        let on = match h {
-            Hit::Reverse => cfg.invert,
-            Hit::Freeze => cfg.freeze_pointer,
-            Hit::Feedback => cfg.show_osd,
-            Hit::Startup => ui.startup,
-            _ => false,
-        };
-        draw_switch(&c, switch_rect_in_row(rr), s, on, ui.hover == Some(*h));
-    }
-
-    // ---- Footer: status ----
-    let fr = r(PAD, FOOT_Y, W - PAD * 2.0, 44.0);
-    card(fr);
-    let present = app.touchpad_present;
-    c.fill_circle((fr.x + 20.0) * s, (fr.y + fr.h / 2.0) * s, 4.5 * s, if present { OK } else { WARN });
-    let status = if present {
-        "Precision touchpad found"
-    } else {
-        "No precision touchpad found, so mouse movement is used"
-    };
-    t(status, &f_small, fr.x + 34.0, fr.y, 380.0, fr.h, TEXT2, Align::Near);
-
-    let now = now_ms();
-    let (live, col) = if !cfg.enabled {
-        ("Paused. Turn VoidPad on to use gestures".to_string(), WARN)
-    } else if app.hold.held {
-        match app.last_action {
-            Some((a, at)) if at >= app.hold.start => (format!("Holding {}  ·  {}", cfg.hold_key.label(), a.label()), ACCENT),
-            _ => (format!("Holding {}  ·  swipe or tap now", cfg.hold_key.label()), ACCENT),
-        }
-    } else {
-        match app.last_action {
-            Some((a, at)) if now.saturating_sub(at) < 5000 => (format!("Last: {}", a.label()), TEXT),
-            _ => (format!("Try it: hold {} and swipe", cfg.hold_key.label()), TEXT3),
-        }
-    };
-    t(&live, &f_body_semi, fr.x + fr.w - 336.0, fr.y, 320.0, fr.h, col, Align::Far);
-    let _ = (cw, ch);
-}
-
-fn set_hover(ui: &mut Ui, h: Option<Hit>) -> bool {
-    if ui.hover != h {
-        ui.hover = h;
-        true
-    } else {
-        false
-    }
-}
-
-fn slider_set(app: &mut App, x_logical: f32) -> bool {
-    let tr = slider_track();
-    let f = ((x_logical - tr.x) / tr.w).clamp(0.0, 1.0);
-    let v = (1.0 + f * 9.0).round() as u8;
-    if v != app.cfg.sensitivity {
-        app.cfg.sensitivity = v;
-        super::apply_config(app);
-        true
-    } else {
-        false
-    }
-}
-
-fn click(app: &mut App, h: Hit) {
-    match h {
-        Hit::Master => app.cfg.enabled = !app.cfg.enabled,
-        Hit::Chip(i) => app.cfg.hold_key = HoldKey::ALL[i],
-        Hit::Volume => app.cfg.volume_gesture = !app.cfg.volume_gesture,
-        Hit::Reverse => app.cfg.invert = !app.cfg.invert,
-        Hit::Freeze => app.cfg.freeze_pointer = !app.cfg.freeze_pointer,
-        Hit::Feedback => app.cfg.show_osd = !app.cfg.show_osd,
-        Hit::Startup => {
-            if let Some(ui) = app.ui.as_mut() {
-                ui.startup = !ui.startup;
-                config::set_start_with_windows(ui.startup);
-                ui.startup = config::start_with_windows();
-            }
-            return;
-        }
-        Hit::Slider => return,
-    }
-    super::apply_config(app);
-}
-
-fn logical(ui: &Ui, lp: LPARAM) -> (f32, f32) {
-    let x = (lp & 0xFFFF) as i16 as f32;
-    let y = ((lp >> 16) & 0xFFFF) as i16 as f32;
-    (x / ui.scale, y / ui.scale)
-}
-
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        let events = w.a11y.as_ref().map(|a| a.update(w.snapshot()));
+        (w.hwnd, change, events, w.start_ticking())
+    });
+    let Some((hwnd, change, events, tick)) = done else { return };
     unsafe {
-        let app = state();
-        let Some(app) = app else { return DefWindowProcW(hwnd, msg, wp, lp) };
+        InvalidateRect(hwnd, null(), 0);
+        if tick.is_some() {
+            SetTimer(hwnd, TIMER_LIVE, 15, None);
+        }
+    }
+    if let Some(events) = events {
+        events.raise();
+    }
+    match change {
+        Some(Change::Close) => close(),
+        Some(c) => super::changed(c),
+        None => {}
+    }
+}
+
+/// Blue like the logo's, where Windows allows it (Windows 11).
+fn title_bar(hwnd: HWND, t: &Theme) {
+    const DEFAULT: u32 = 0xFFFF_FFFF;
+    unsafe {
+        let set = |id: u32, v: u32| DwmSetWindowAttribute(hwnd, id, &v as *const u32 as _, 4) >= 0;
+        let custom = |c| if t.high_contrast { DEFAULT } else { gfx::colorref(c) };
+        let blue = set(35, custom(t.title_bar)) && !t.high_contrast;
+        set(36, custom(t.title_text));
+        set(34, custom(t.title_bar));
+        set(20, blue as u32); // white buttons
+        // The logo is right below, so the bar does not repeat it.
+        let hide = WTA_OPTIONS {
+            dwFlags: if blue { WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON } else { 0 },
+            dwMask: WTNCA_NODRAWCAPTION | WTNCA_NODRAWICON,
+        };
+        SetWindowThemeAttribute(hwnd, WTA_NONCLIENT, &hide as *const _ as _, size_of::<WTA_OPTIONS>() as u32);
+    }
+}
+
+/// The scale or the screen changed. `corner` is where Windows wants the window.
+fn rescale(hwnd: HWND, corner: Option<POINT>) {
+    let screen = system::screen_of(hwnd);
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let screen = system::Screen { dpi, scale: screen.scale / screen.dpi as f32 * dpi as f32, ..screen };
+    let (scale, w, h) = fit(screen);
+    let changed = with(|win| {
+        if win.text.scale == scale {
+            return false;
+        }
+        win.text = Text::new(scale, false);
+        win.background = None;
+        true
+    });
+    let mut now: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetWindowRect(hwnd, &mut now) };
+    let at = corner.unwrap_or(POINT { x: now.left, y: now.top });
+    if size_of_rect(&now) != (w, h) || (at.x, at.y) != (now.left, now.top) {
+        unsafe { SetWindowPos(hwnd, null_mut(), at.x, at.y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+    }
+    if changed == Some(true) {
+        update(|_| None);
+    }
+}
+
+/// Colours, contrast or animations may have changed.
+fn restyle(hwnd: HWND) {
+    let (theme, motion) = (system::theme(), system::animations());
+    let changed = with(|w| {
+        w.live.motion = motion;
+        std::mem::replace(&mut w.theme, theme) != theme
+    });
+    if changed == Some(true) {
+        title_bar(hwnd, &theme);
+        unsafe { InvalidateRect(hwnd, null(), 0) };
+    }
+    rescale(hwnd, None);
+}
+
+// ---- Drawing -----------------------------------------------------------------------
+
+impl Window {
+    /// Returns the window if its timer has to be started.
+    fn start_ticking(&mut self) -> Option<HWND> {
+        let start = !self.ticking && self.live.moving(now_ms());
+        self.ticking |= start;
+        start.then_some(self.hwnd)
+    }
+
+    fn paint(&mut self, dc: HDC, dirty: &RECT, w: i32, h: i32) {
+        let key = (self.theme, self.view.model.settings.enabled);
+        if self.background.as_ref().is_none_or(|(b, k)| *k != key || (b.w, b.h) != (w, h)) {
+            let Some(b) = Bitmap::new(w, h) else { return };
+            paint::background(b.dc, &self.theme, self.text.scale, key.1);
+            self.background = Some((b, key));
+        }
+        if self.back.as_ref().is_none_or(|b| (b.w, b.h) != (w, h)) {
+            self.back = Bitmap::new(w, h);
+        }
+        let (Some((base, _)), Some(back)) = (&self.background, &self.back) else { return };
+        let (dw, dh) = size_of_rect(dirty);
+        let at = POINT { x: dirty.left, y: dirty.top };
+        unsafe {
+            let region = CreateRectRgnIndirect(dirty);
+            SelectClipRgn(back.dc, region);
+            DeleteObject(region);
+        }
+        gfx::copy(back.dc, base.dc, at, dw, dh);
+        let now = now_ms();
+        let look = paint::Look { view: &self.view, live: &self.live, now, theme: &self.theme, text: &self.text };
+        paint::foreground(back.dc, &look);
+        unsafe {
+            GdiFlush();
+            SelectClipRgn(back.dc, null_mut());
+        }
+        gfx::copy(dc, back.dc, at, dw, dh);
+    }
+
+    // ---- Screen readers ---------------------------------------------------------------
+
+    fn snapshot(&self) -> a11y::Snapshot {
+        let mut corner = POINT { x: 0, y: 0 };
+        let focused = unsafe {
+            ClientToScreen(self.hwnd, &mut corner);
+            GetFocus() == self.hwnd
+        };
+        let s = self.text.scale;
+        let place = |r: Rect| a11y::Rect {
+            x: (corner.x as f32 + r.x * s) as f64,
+            y: (corner.y as f32 + r.y * s) as f64,
+            w: (r.w * s) as f64,
+            h: (r.h * s) as f64,
+        };
+        let item = |n: Node| {
+            let d = self.view.describe(n);
+            let open = matches!((n, self.view.menu), (Node::Control(c), Some(m)) if m.owner == c);
+            let kind = match d.role {
+                Role::Switch => a11y::Kind::Switch { on: d.checked },
+                Role::DropDown => a11y::Kind::Menu { value: d.value, open },
+                Role::Slider => a11y::Kind::Slider {
+                    value: self.view.model.settings.sensitivity as f64,
+                    min: SENSITIVITY_MIN as f64,
+                    max: SENSITIVITY_MAX as f64,
+                    step: 1.0,
+                    text: d.value,
+                },
+                Role::Button => a11y::Kind::Button,
+                Role::MenuItem => a11y::Kind::MenuItem { chosen: d.checked },
+                Role::Text => a11y::Kind::Status,
+            };
+            a11y::Item { id: id_of(n), name: d.name, help: d.help, kind, rect: place(d.rect), enabled: true }
+        };
+        a11y::Snapshot {
+            title: "VoidPad".into(),
+            rect: place(Rect::new(0.0, 0.0, WIDTH, HEIGHT)),
+            items: self.view.nodes().into_iter().map(item).collect(),
+            focus: focused.then(|| id_of(self.view.focused_node())),
+        }
+    }
+
+    fn a11y_action(&mut self, id: i32, action: usize, value: f64) -> Option<Change> {
+        let node = self.view.nodes().into_iter().find(|&n| id_of(n) == id)?;
+        match (action, node) {
+            (a11y::ACT_FOCUS, Node::Control(c)) => {
+                self.view.focus = c;
+                self.view.focus_visible = true;
+                None
+            }
+            (a11y::ACT_FOCUS, Node::MenuItem(i)) => {
+                self.view.menu.as_mut()?.active = Some(i);
+                None
+            }
+            (a11y::ACT_PRESS | a11y::ACT_OPEN, Node::Control(c)) => self.view.activate(c, true),
+            (a11y::ACT_PRESS, Node::MenuItem(i)) => self.view.choose(i),
+            (a11y::ACT_CLOSE, _) => {
+                self.view.menu = None;
+                None
+            }
+            (a11y::ACT_SET_VALUE, Node::Control(Control::Sensitivity)) => self.view.set_sensitivity(value.round() as u8),
+            _ => None,
+        }
+    }
+}
+
+fn id_of(n: Node) -> i32 {
+    match n {
+        Node::Control(c) => c.index() as i32 + 1,
+        Node::Status => ID_STATUS,
+        Node::MenuItem(i) => ID_MENU + i as i32,
+    }
+}
+
+// ---- Input ----------------------------------------------------------------------------
+
+fn position(lp: LPARAM) -> (i32, i32) {
+    ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32)
+}
+
+/// In 96-DPI pixels.
+fn logical(w: &Window, lp: LPARAM) -> (f32, f32) {
+    let (x, y) = position(lp);
+    ((x as f32 + 0.5) / w.text.scale, (y as f32 + 0.5) / w.text.scale)
+}
+
+fn key_of(vk: u16) -> Option<Key> {
+    let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+    Some(match vk {
+        VK_TAB if shift => Key::BackTab,
+        VK_TAB => Key::Tab,
+        VK_RETURN => Key::Enter,
+        VK_SPACE => Key::Space,
+        VK_ESCAPE => Key::Escape,
+        VK_LEFT => Key::Left,
+        VK_RIGHT => Key::Right,
+        VK_UP => Key::Up,
+        VK_DOWN => Key::Down,
+        VK_HOME => Key::Home,
+        VK_END => Key::End,
+        VK_PRIOR => Key::PageUp,
+        VK_NEXT => Key::PageDown,
+        _ => return None,
+    })
+}
+
+fn moved(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
+    let mut change = None;
+    let done = with(|w| {
+        let (x, y) = logical(w, lp);
+        // MK_LBUTTON: the release may have gone to another window.
+        if w.view.sliding && wp & 0x0001 == 0 {
+            w.view.cancel();
+        }
+        change = w.view.drag(x);
+        (w.view.pointer_at(Some((x, y))), !std::mem::replace(&mut w.tracking, true))
+    });
+    let Some((repaint, track)) = done else { return };
+    if track {
+        let mut t =
+            TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+        unsafe { TrackMouseEvent(&mut t) };
+    }
+    if change.is_some() {
+        update(|_| change);
+    } else if repaint {
+        unsafe { InvalidateRect(hwnd, null(), 0) };
+    }
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
         match msg {
             WM_PAINT => {
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                let mut rc: RECT = std::mem::zeroed();
-                GetClientRect(hwnd, &mut rc);
-                let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-                if let Some(ui) = &app.ui {
-                    let mem = CreateCompatibleDC(hdc);
-                    let bmp = CreateCompatibleBitmap(hdc, w.max(1), h.max(1));
-                    let old = SelectObject(mem, bmp);
-                    paint(app, ui, mem, w, h);
-                    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-                    SelectObject(mem, old);
-                    DeleteObject(bmp);
-                    DeleteDC(mem);
+                let dc = BeginPaint(hwnd, &mut ps);
+                let mut r: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut r);
+                if r.right > 0 && r.bottom > 0 {
+                    with(|w| w.paint(dc, &ps.rcPaint, r.right, r.bottom));
                 }
                 EndPaint(hwnd, &ps);
-                0
+                return 0;
             }
-            WM_ERASEBKGND => 1,
+            WM_ERASEBKGND => return 1,
+            WM_TIMER if wp == TIMER_LIVE => {
+                let state = with(|w| {
+                    let now = now_ms();
+                    let more = w.live.moving(now);
+                    w.ticking = more;
+                    (more, w.live.switching(now), w.text.scale)
+                });
+                let Some((more, switching, s)) = state else { return 0 };
+                if !more {
+                    KillTimer(hwnd, TIMER_LIVE);
+                }
+                // One last time after everything came to rest, too.
+                let px = |v: f32| (v * s) as i32;
+                let pad = RECT { left: px(PAD.x) - 2, top: px(PAD.y) - 2, right: px(PAD.right()) + 3, bottom: px(PAD.bottom()) + 3 };
+                InvalidateRect(hwnd, if more && !switching { &pad } else { null() }, 0);
+                return 0;
+            }
             WM_MOUSEMOVE => {
-                let Some(ui) = app.ui.as_mut() else { return 0 };
-                let (x, y) = logical(ui, lp);
-                if !ui.tracking {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    TrackMouseEvent(&mut tme);
-                    ui.tracking = true;
-                }
-                let mut dirty = set_hover(ui, hit_test(x, y));
-                if ui.dragging {
-                    dirty |= slider_set(app, x);
-                }
-                if dirty {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                }
-                0
+                moved(hwnd, wp, lp);
+                return 0;
             }
             WM_MOUSELEAVE => {
-                if let Some(ui) = app.ui.as_mut() {
-                    ui.tracking = false;
-                    if set_hover(ui, None) {
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
-                    }
+                let repaint = with(|w| {
+                    w.tracking = false;
+                    w.view.pointer_at(None)
+                });
+                if repaint == Some(true) {
+                    InvalidateRect(hwnd, null(), 0);
                 }
-                0
+                return 0;
             }
-            WM_LBUTTONDOWN => {
-                let Some(ui) = app.ui.as_mut() else { return 0 };
-                let (x, y) = logical(ui, lp);
-                if let Some(h) = hit_test(x, y) {
-                    if h == Hit::Slider {
-                        ui.dragging = true;
-                        SetCapture(hwnd);
-                        slider_set(app, x);
-                    } else {
-                        click(app, h);
-                    }
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                }
-                0
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                SetCapture(hwnd);
+                update(|w| {
+                    let (x, y) = logical(w, lp);
+                    w.view.press(x, y)
+                });
+                return 0;
             }
             WM_LBUTTONUP => {
-                if let Some(ui) = app.ui.as_mut() {
-                    if ui.dragging {
-                        ui.dragging = false;
-                        ReleaseCapture();
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
-                    }
-                }
-                0
+                update(|w| {
+                    let (x, y) = logical(w, lp);
+                    w.view.release(x, y)
+                });
+                ReleaseCapture();
+                return 0;
+            }
+            WM_CAPTURECHANGED => {
+                update(|w| {
+                    w.view.cancel();
+                    None
+                });
+                return 0;
             }
             WM_KEYDOWN => {
-                // Arrow keys nudge the sensitivity; Esc closes.
-                let vk = wp as u16;
-                if vk == VK_ESCAPE {
-                    DestroyWindow(hwnd);
-                } else if vk == VK_LEFT || vk == VK_RIGHT {
-                    let s = app.cfg.sensitivity as i32 + if vk == VK_RIGHT { 1 } else { -1 };
-                    app.cfg.sensitivity = s.clamp(1, 10) as u8;
-                    super::apply_config(app);
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                let Some(key) = key_of(wp as u16) else { return DefWindowProcW(hwnd, msg, wp, lp) };
+                // Holding a key down must not switch things on and off.
+                let repeat = lp & (1 << 30) != 0;
+                if !(repeat && matches!(key, Key::Enter | Key::Space | Key::Escape)) {
+                    update(|w| w.view.key(key));
                 }
-                0
+                return 0;
             }
-            WM_SETCURSOR => {
-                if (lp & 0xFFFF) as u32 == HTCLIENT {
-                    if let Some(ui) = &app.ui {
-                        let id = if ui.hover.is_some() { IDC_HAND } else { IDC_ARROW };
-                        SetCursor(LoadCursorW(std::ptr::null_mut(), id));
-                        return 1;
-                    }
+            WM_CHAR => {
+                if let Some(c) = char::from_u32(wp as u32).filter(|c| c.is_alphanumeric()) {
+                    update(|w| w.view.key(Key::Char(c)));
                 }
-                DefWindowProcW(hwnd, msg, wp, lp)
-            }
-            WM_TIMER => {
-                if wp == TIMER_REFRESH {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                }
-                0
-            }
-            WM_DPICHANGED => {
-                if let Some(ui) = app.ui.as_mut() {
-                    ui.scale = ((wp >> 16) & 0xFFFF).max(96) as f32 / 96.0;
-                }
-                let rc = &*(lp as *const RECT);
-                SetWindowPos(hwnd, std::ptr::null_mut(), rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_NOACTIVATE);
-                InvalidateRect(hwnd, std::ptr::null(), 0);
-                0
+                return 0;
             }
             WM_ACTIVATE => {
-                if let Some(ui) = app.ui.as_mut() {
-                    ui.startup = config::start_with_windows();
+                if wp & 0xFFFF == WA_INACTIVE as usize {
+                    update(|w| {
+                        w.view.deactivate();
+                        None
+                    });
+                } else {
+                    super::window_active();
                 }
-                InvalidateRect(hwnd, std::ptr::null(), 0);
-                DefWindowProcW(hwnd, msg, wp, lp)
             }
+            WM_SETFOCUS | WM_KILLFOCUS | WM_EXITSIZEMOVE => {
+                update(|_| None);
+                return 0;
+            }
+            WM_GETOBJECT => {
+                use windows::Win32::Foundation as wf;
+                let (h, w, l) = (wf::HWND(hwnd as _), wf::WPARAM(wp), wf::LPARAM(lp));
+                let answer = with(|win| win.a11y.as_ref().and_then(|a| a.on_get_object(h, w, l)));
+                if let Some(answer) = answer.flatten() {
+                    return answer().0;
+                }
+            }
+            WM_A11Y => {
+                let (id, action) = (wp as u32 as i32, wp >> 32);
+                if action == a11y::ACT_FOCUS {
+                    SetFocus(hwnd);
+                }
+                update(|w| w.a11y_action(id, action, f64::from_bits(lp as u64)));
+                return 0;
+            }
+            WM_DPICHANGED => {
+                let r = &*(lp as *const RECT);
+                rescale(hwnd, Some(POINT { x: r.left, y: r.top }));
+                return 0;
+            }
+            WM_DISPLAYCHANGE => rescale(hwnd, None),
+            WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => restyle(hwnd),
             WM_DESTROY => {
-                KillTimer(hwnd, TIMER_REFRESH);
-                app.ui = None;
-                0
+                let window = WINDOW.try_with(|w| w.try_borrow_mut().ok().and_then(|mut w| w.take())).ok().flatten();
+                if let Some(a) = window.and_then(|mut w| w.a11y.take()) {
+                    a.destroy();
+                }
+                super::window_closed();
+                return 0;
             }
-            _ => DefWindowProcW(hwnd, msg, wp, lp),
+            _ => {}
         }
+        DefWindowProcW(hwnd, msg, wp, lp)
     }
 }

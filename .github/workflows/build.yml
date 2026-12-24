@@ -1,6 +1,6 @@
 name: Build
 
-# Every push and pull request: run the tests and build unsigned VoidPad.exe, the installer and the zips.
+# Every push and pull request: run the tests, use VoidPad on Windows, and build unsigned VoidPad.exe, the installer and the zips.
 # A version tag (v1.0.0, ...) with the SignPath secrets set: also sign VoidPad.exe, build the installer
 # around the signed exe, then sign the installer. Each signing request waits for manual approval in SignPath.
 #
@@ -20,6 +20,35 @@ permissions:
   contents: read
 
 jobs:
+  # Runs VoidPad on a real Windows desktop: holds the key, swipes, clicks, and reads
+  # the window the way a screen reader does. Its screenshots are kept for a look.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      VOIDPAD_SHOTS: ${{ github.workspace }}\shots
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unit tests
+        run: cargo test --locked --bins
+
+      - name: Use VoidPad like a person
+        run: |
+          New-Item -ItemType Directory -Force shots | Out-Null
+          cargo test --locked --test windows -- --ignored --nocapture
+
+      - name: Draw every state of the window
+        run: cargo run --locked --release --features devtools -- --snapshot shots
+
+      - name: Keep the pictures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: screenshots
+          path: shots
+          retention-days: 7
+
   build:
     runs-on: ubuntu-24.04
     # Long enough for two SignPath approvals on a release.
