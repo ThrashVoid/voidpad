@@ -10,6 +10,7 @@ mod paint;
 mod snapshot;
 mod store;
 mod system;
+mod trouble;
 mod ui;
 mod util;
 
@@ -137,7 +138,12 @@ fn find_running() -> Option<HWND> {
 
 /// Asks a running VoidPad to open its window or to quit.
 fn tell_running(quit: bool, quiet: bool) {
-    let Some(hwnd) = find_running() else { return };
+    let Some(hwnd) = find_running() else {
+        if !quit && !quiet {
+            trouble::say(NO_ANSWER);
+        }
+        return;
+    };
     unsafe {
         if quit {
             post(hwnd, WM_VP_QUIT, 0, 0);
@@ -152,10 +158,17 @@ fn tell_running(quit: bool, quiet: bool) {
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, &mut pid);
             AllowSetForegroundWindow(pid);
-            post(hwnd, WM_VP_SHOW, 0, 0);
+            // Posting always seems to work, even if nobody reads the message.
+            let answers = SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 3000, null_mut()) != 0;
+            if !post(hwnd, WM_VP_SHOW, 0, 0) || !answers {
+                trouble::say(NO_ANSWER);
+            }
         }
     }
 }
+
+const NO_ANSWER: &str = "VoidPad is already running, but it doesn't answer.\n\n\
+    Press Ctrl+Shift+Esc, choose VoidPad in the list, then \"End task\", and start VoidPad again.";
 
 pub fn run() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -169,6 +182,11 @@ pub fn run() {
             snapshot::run(args.get(i + 1).map_or(".", |s| s));
             return gfx::shutdown(token);
         }
+
+        if has("--crashed") {
+            return trouble::show_crash();
+        }
+        trouble::watch();
 
         // One VoidPad per user is enough.
         let mutex = CreateMutexW(null(), 0, wide(r"Local\VoidPad.SingleInstance").as_ptr());
@@ -190,6 +208,21 @@ pub fn run() {
         let name = wide("VoidPad");
         let (ex, style) = (WS_EX_TOOLWINDOW, WS_OVERLAPPED);
         let hwnd = CreateWindowExW(ex, class.as_ptr(), name.as_ptr(), style, 0, 0, 0, 0, null_mut(), null_mut(), instance(), null());
+
+        if hwnd.is_null() {
+            return trouble::say("VoidPad could not start, because Windows did not give it a window. Restarting the PC may help.");
+        }
+        // A VoidPad that runs as administrator still listens to one that does not.
+        for m in [WM_VP_SHOW, WM_VP_QUIT, WM_NULL] {
+            ChangeWindowMessageFilterEx(hwnd, m, MSGFLT_ALLOW, null_mut());
+        }
+
+        #[cfg(feature = "devtools")]
+        match args.iter().position(|a| a == "--crash").and_then(|i| args.get(i + 1)).map(|s| s.as_str()) {
+            Some("panic") => panic!("a test"),
+            Some(_) => std::ptr::write_volatile(8 as *mut u32, 1),
+            None => {}
+        }
 
         let loaded = store::load();
         let settings = loaded.settings;

@@ -72,8 +72,8 @@ jobs:
           sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             gcc-mingw-w64-x86-64 nsis zip
-          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
-          rustup default stable
+          rustup show active-toolchain || rustup toolchain install # the one in rust-toolchain.toml
+          rustc --version
 
       - name: Read version
         id: version
@@ -171,3 +171,49 @@ jobs:
             dist/VoidPad-Setup-*.exe
             dist/VoidPad-*-portable.zip
             dist/VoidPad-*-source.zip
+
+  # Installs the finished setup file on Windows, opens VoidPad from the Start menu, and
+  # uses it like a person. This is the exe people get; the job above builds its own.
+  installed:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      VOIDPAD_SHOTS: ${{ github.workspace }}\shots
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: VoidPad-*
+          path: setup
+          merge-multiple: true
+
+      - name: Install, and open it from the Start menu
+        run: |
+          New-Item -ItemType Directory -Force shots | Out-Null
+          $setup = Get-ChildItem setup\VoidPad-Setup-*.exe
+          Start-Process $setup.FullName '/S' -Wait
+          $exe = "$env:LOCALAPPDATA\Programs\VoidPad\VoidPad.exe"
+          Get-Item $exe | Format-List FullName, Length, VersionInfo
+          Start-Process "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\VoidPad.lnk"
+          Start-Sleep 4
+          $p = Get-Process VoidPad -ErrorAction SilentlyContinue
+          $p | Format-List Id, Path, MainWindowTitle, MainWindowHandle
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error', 'Windows Error Reporting' } -MaxEvents 5 -ErrorAction SilentlyContinue |
+            Where-Object Message -match VoidPad | Format-List TimeCreated, Message
+          if (-not $p) { throw 'VoidPad is not running after its start' }
+          if ($p.MainWindowHandle -eq 0) { throw 'VoidPad runs, but shows no window' }
+          Start-Process $exe '--quit' -Wait
+          "VOIDPAD_EXE=$exe" >> $env:GITHUB_ENV
+
+      - name: Use the installed VoidPad like a person
+        run: cargo test --locked --test windows -- --ignored --nocapture
+
+      - name: Keep the pictures
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: screenshots-installed
+          path: shots
+          retention-days: 7
