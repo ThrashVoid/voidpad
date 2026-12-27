@@ -99,6 +99,12 @@ fn button_usages(c: &HIDP_BUTTON_CAPS) -> (u16, u16) {
     unsafe { usages(c.IsRange != 0, (c.Anonymous.Range.UsageMin, c.Anonymous.Range.UsageMax), c.Anonymous.NotRange.Usage) }
 }
 
+pub fn unregister() {
+    let (page, usage) = (PAGE_DIGITIZER, USAGE_TOUCHPAD);
+    let rid = RAWINPUTDEVICE { usUsagePage: page, usUsage: usage, dwFlags: RIDEV_REMOVE, hwndTarget: null_mut() };
+    unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) };
+}
+
 pub fn register(hwnd: HWND) -> bool {
     let rid = RAWINPUTDEVICE {
         usUsagePage: PAGE_DIGITIZER,

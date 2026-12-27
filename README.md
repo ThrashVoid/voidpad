@@ -69,7 +69,7 @@ cargo build --release --target x86_64-pc-windows-gnu
 ./tools/package.sh          # builds the installer and zips into dist/
 ```
 
-`cargo test` runs the unit tests on any OS. On Windows, `cargo test --test windows -- --ignored` also starts the real app and uses it: it holds the key, swipes, clicks, and reads the window like a screen reader. It takes over the mouse and the keyboard for a few seconds.
+`cargo test --workspace` runs the unit tests on any OS. On Windows, `cargo test --test windows -- --ignored` also starts the real app and uses it: it holds the key, swipes, clicks, and reads the window like a screen reader. It takes over the mouse and the keyboard for a few seconds.
 
 `cargo run --features devtools -- --snapshot <folder>` draws every state of the window and of the on-screen label as pictures.
 
@@ -77,25 +77,30 @@ GitHub Actions (`.github/workflows/build.yml`) runs the tests, uses the app on a
 
 Project layout:
 
-Works on any OS, with unit tests:
+Gestures without any window, as a library that other programs can build in, `crates/voidpad-core`:
 
 - `src/gesture.rs`: recognises swipes and taps
 - `src/hold.rs`: what the hold key does, and when it is still an ordinary key
 - `src/settings.rs`: the settings and their file format
-- `src/view.rs`: the window without Windows: layout, texts, mouse and keyboard
+- `src/win/input.rs`: keyboard and mouse hooks on their own thread, media keys
+- `src/win/ptp.rs`: fingers on a precision touchpad (Raw Input, HID)
+- `src/win/audio.rs`, `src/win/media.rs`: volume, and the song that is playing (Cargo feature `media`)
+- `src/win/turn.rs`: makes sure only one program at a time reacts to gestures
+
+The window without Windows, with unit tests:
+
+- `src/view.rs`: layout, texts, mouse and keyboard
 - `src/live.rs`: the live picture of a gesture
 - `src/theme.rs`, `src/wordmark.rs`: colours and lettering from the logo
 
 Windows only, in `src/app/`:
 
 - `mod.rs`: start, tray icon, and what happens after a gesture
-- `input.rs`: keyboard and mouse hooks on their own thread, media keys
-- `ptp.rs`: fingers on a precision touchpad (Raw Input, HID)
-- `audio.rs`, `media.rs`: volume, and the song that is playing
 - `ui.rs`, `paint.rs`, `gfx.rs`: the settings window, drawn with GDI+
 - `a11y.rs`: the window for screen readers (UI Automation)
 - `osd.rs`: the on-screen label
 - `store.rs`, `system.rs`: settings file, start with Windows, Windows' own settings
+- `trouble.rs`: notes and shows a crash or a failed start
 
 The rest:
 
@@ -104,6 +109,12 @@ The rest:
 - `tools/make_icons.py`, `tools/make_installer_art.py`: draw the icons and the installer's picture from the logo
 - `.github/workflows/build.yml`: CI build and SignPath signing
 - `.signpath/artifact-configurations/default.xml`: what SignPath is allowed to sign
+
+## VoidPad inside another program
+
+`voidpad-core` lets another Windows program offer the same gestures. The start of [`crates/voidpad-core/src/lib.rs`](crates/voidpad-core/src/lib.rs) shows how.
+
+If VoidPad runs at the same time, the other program steps aside, and carries on when VoidPad closes. A gesture never counts twice.
 
 ## Code signing policy
 

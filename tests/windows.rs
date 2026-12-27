@@ -8,9 +8,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::ptr::{null, null_mut};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
+use voidpad_core::{Action, Event, KeyEvent, Listener, Options, Role, Settings};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::UI::Accessibility::*;
 use windows_sys::Win32::Foundation::*;
@@ -47,6 +48,8 @@ fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
 
 /// Keys VoidPad pressed.
 static PRESSED: Mutex<Vec<u32>> = Mutex::new(vec![]);
+/// VoidPad inside this program, getting its keys from the hook below.
+static HOSTED: RwLock<Option<Listener>> = RwLock::new(None);
 /// Mouse buttons that reached the window under the pointer.
 static CLICKS: AtomicUsize = AtomicUsize::new(0);
 
@@ -54,6 +57,12 @@ unsafe extern "system" fn listen(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let k = unsafe { *(lp as *const KBDLLHOOKSTRUCT) };
     if code == 0 && k.dwExtraInfo == MAGIC && wp as u32 == WM_KEYDOWN {
         PRESSED.lock().unwrap().push(k.vkCode);
+    }
+    if code == 0 && k.dwExtraInfo != MAGIC {
+        let k = KeyEvent { vk: k.vkCode, scan: k.scanCode, flags: k.flags, time: k.time, extra: k.dwExtraInfo };
+        if HOSTED.read().unwrap().as_ref().is_some_and(|l| l.key(k)) {
+            return 1;
+        }
     }
     unsafe { CallNextHookEx(null_mut(), code, wp, lp) }
 }
@@ -334,4 +343,97 @@ fn screen_reader() {
     // A second start only brings the window back.
     assert!(Command::new(exe()).env("APPDATA", &app.folder).status().unwrap().success());
     wait_for("the window to open again", || !find("VoidPadSettings").is_null());
+}
+
+// ---- VoidPad inside another program ------------------------------------------------
+
+/// What the extension told, without the news about the hook and the touchpad.
+static TOLD: Mutex<Vec<Event>> = Mutex::new(vec![]);
+
+fn note(e: Event) {
+    if matches!(e, Event::Active(_) | Event::Fired { .. }) {
+        TOLD.lock().unwrap().push(e);
+    }
+}
+
+fn told() -> Vec<Event> {
+    std::mem::take(&mut TOLD.lock().unwrap())
+}
+
+fn wait_told(e: Event) {
+    wait_for(&format!("{e:?}"), || TOLD.lock().unwrap().contains(&e));
+    ms(300); // and nothing after it
+    assert_eq!(told(), [e]);
+}
+
+const NEXT: u32 = VK_MEDIA_NEXT_TRACK as u32;
+
+fn next_track() -> Vec<u32> {
+    hold(|| swipe(14, 0))
+}
+
+#[test]
+#[ignore = "uses the real mouse and keyboard"]
+fn an_extension_makes_room_for_the_app() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = scratch("turns");
+    let _watcher = Watcher::new();
+    unsafe { SetCursorPos(450, 350) };
+    told();
+    let extension = voidpad_core::start(Options::new(Role::Extension, Settings::default()), note).unwrap();
+    assert!(voidpad_core::start(Options::new(Role::Extension, Settings::default()), |_| ()).is_none(), "one per program");
+    wait_told(Event::Active(true));
+    assert_eq!(next_track(), [NEXT], "the extension alone");
+    told();
+
+    // The app takes over, and one gesture still counts once.
+    let mut app = App::start(&folder, &["--tray"]);
+    wait_told(Event::Active(false));
+    assert_eq!(next_track(), [NEXT], "the app and the extension");
+    assert_eq!(told(), [], "the extension stays out of it");
+    assert!(Command::new(exe()).arg("--quit").env("APPDATA", &folder).status().unwrap().success());
+    app.child.wait().unwrap();
+    wait_told(Event::Active(true));
+    assert_eq!(next_track(), [NEXT], "the extension again");
+    told();
+
+    // The same when the app crashes.
+    let mut app = App::start(&folder, &["--tray"]);
+    wait_told(Event::Active(false));
+    app.child.kill().unwrap();
+    wait_told(Event::Active(true));
+    assert_eq!(next_track(), [NEXT], "after a crash");
+
+    // An extension that starts later waits as well, and can be stopped while it does.
+    drop(extension);
+    told();
+    assert_eq!(next_track(), [], "nobody listens");
+    let _app = App::start(&folder, &["--tray"]);
+    let late = voidpad_core::start(Options::new(Role::Extension, Settings::default()), note).unwrap();
+    ms(500);
+    assert_eq!(told(), []);
+    assert_eq!(next_track(), [NEXT], "only the app");
+    let start = Instant::now();
+    drop(late);
+    assert!(start.elapsed() < Duration::from_millis(500), "stops at once");
+}
+
+#[test]
+#[ignore = "uses the real mouse and keyboard"]
+fn a_host_can_bring_its_own_hook_and_actions() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _watcher = Watcher::new();
+    unsafe { SetCursorPos(450, 350) };
+    told();
+    let options = Options { act: false, keyboard_hook: false, ..Options::new(Role::Extension, Settings::default()) };
+    *HOSTED.write().unwrap() = voidpad_core::start(options, note);
+    wait_told(Event::Active(true));
+    let caps = caps_lock_on();
+    assert_eq!(next_track(), [], "it presses nothing itself");
+    assert!(matches!(told()[..], [Event::Fired { action: Action::Next, steps: 1, id: 0, .. }]));
+    assert_eq!(caps_lock_on(), caps, "Caps Lock was kept from Windows");
+    assert_eq!(hold(|| ()), [VK_CAPITAL as u32], "a quick press is still Caps Lock");
+    hold(|| ()); // and back
+    let extension = HOSTED.write().unwrap().take();
+    drop(extension);
 }

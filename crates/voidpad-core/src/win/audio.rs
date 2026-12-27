@@ -1,7 +1,9 @@
 //! Changes the volume of the default speaker on a thread of its own, one
 //! percent at a time. Calls the COM vtables directly, which keeps VoidPad small.
 
-use super::util::{now_ms, post};
+use super::emit;
+use super::util::now_ms;
+use crate::Event;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::{Condvar, Mutex};
@@ -97,10 +99,6 @@ fn ask(f: impl FnOnce(&mut Todo)) {
     WAKE.notify_one();
 }
 
-/// Posted to the window after each change: wparam is the volume in percent
-/// (or `UNKNOWN`), lparam is 1 if muted.
-pub const UNKNOWN: usize = 1000;
-
 /// Remembers the wanted volume, because some devices round it and the next
 /// small step would never get past the rounding.
 #[derive(Clone, Copy)]
@@ -135,7 +133,7 @@ fn apply(todo: Todo, last: &mut Option<Last>) -> Option<(f32, bool)> {
 
 /// Starts the thread. `fallback` presses the volume keys instead, for when
 /// there is no speaker to talk to.
-pub fn start(hwnd: isize, msg: u32, fallback: fn(percent: i32, mute: bool)) {
+pub fn start(fallback: fn(percent: i32, mute: bool)) {
     std::thread::spawn(move || {
         unsafe { CoInitializeEx(null(), COINIT_MULTITHREADED as u32) };
         let mut last = None;
@@ -148,15 +146,13 @@ pub fn start(hwnd: isize, msg: u32, fallback: fn(percent: i32, mute: bool)) {
                 std::mem::take(&mut *t)
             };
             let (level, muted) = match apply(todo, &mut last) {
-                Some((level, muted)) => ((level * 100.0).round() as usize, muted),
+                Some((level, muted)) => (Some((level * 100.0).round() as u32), muted),
                 None => {
                     fallback(todo.percent, todo.toggle_mute);
-                    (UNKNOWN, false)
+                    (None, false)
                 }
             };
-            // The direction tells the pill what to say when the level is unknown.
-            let way = if todo.percent == 0 { 0 } else { 2 };
-            post(hwnd as _, msg, level, muted as isize | way);
+            emit(Event::Volume { level, muted, moved: todo.percent != 0 });
         }
     });
 }

@@ -95,6 +95,21 @@ pub struct Finger {
     pub y: f32,
 }
 
+/// A picture of the pad to draw: positions are 0..=1 across and down the touchpad.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PadFrame {
+    pub fingers: [(f32, f32); 5],
+    pub count: usize,
+    /// The track change that is coming up, and how close it is.
+    pub leaning: Option<(Gesture, f32)>,
+}
+
+impl PadFrame {
+    pub fn points(&self) -> &[(f32, f32)] {
+        &self.fingers[..self.count.min(5)]
+    }
+}
+
 const TAP_MAX_MS: u64 = 300;
 /// Two fingers rarely land and lift together, so they get a little longer.
 const TWO_FINGER_TAP_MAX_MS: u64 = 350;

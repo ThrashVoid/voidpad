@@ -1,15 +1,11 @@
 //! VoidPad for Windows. This thread owns the tray icon, the settings window and
-//! the pill; `input` listens to the keyboard and the touchpad on its own thread,
-//! `audio` and `media` do the slow work on theirs.
+//! the pill. `voidpad_core` listens to the keyboard and the touchpad and presses
+//! the media keys on threads of its own.
 
 mod a11y;
-mod audio;
 mod gfx;
-mod input;
-mod media;
 mod osd;
 mod paint;
-mod ptp;
 #[cfg(feature = "devtools")]
 mod snapshot;
 mod store;
@@ -23,13 +19,13 @@ use crate::settings::Settings;
 use crate::view::{Change, Model};
 use paint::Symbol;
 use std::cell::RefCell;
-use std::os::windows::io::AsRawHandle;
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 use util::{instance, now_ms, post, wide};
+use voidpad_core::{Event, Listener, Options, Role};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
-use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -39,8 +35,17 @@ const WM_TRAY: u32 = WM_APP + 1;
 // These two are also sent by other versions of VoidPad, so they must not change.
 const WM_VP_SHOW: u32 = WM_APP + 4;
 const WM_VP_QUIT: u32 = WM_APP + 5;
-const WM_VOLUME: u32 = WM_APP + 30;
-const WM_MEDIA: u32 = WM_APP + 31;
+
+// What the listener tells, see `pass_on`.
+const WM_HOLD: u32 = WM_APP + 20; // wparam: 1 held, 0 released
+const WM_FIRED: u32 = WM_APP + 21; // wparam: index in Gesture::ALL, lparam: media id
+const WM_FINGERS: u32 = WM_APP + 22;
+const WM_TOUCHPAD: u32 = WM_APP + 23; // wparam: 1 connected
+const WM_LISTENING: u32 = WM_APP + 24; // wparam: 1 the keyboard hook works
+const WM_VOLUME: u32 = WM_APP + 30; // wparam: percent or UNKNOWN, lparam: 1 muted, 2 moved
+const WM_MEDIA: u32 = WM_APP + 31; // wparam: media id
+/// The speaker did not tell its volume.
+const UNKNOWN: usize = 1000;
 
 const TIMER_RESULT: usize = 1;
 const TIMER_SAVE: usize = 2;
@@ -73,11 +78,35 @@ struct Core {
 
 thread_local! {
     static CORE: RefCell<Option<Core>> = const { RefCell::new(None) };
+    static LISTENER: RefCell<Option<Listener>> = const { RefCell::new(None) };
 }
 
 /// Only for a moment: nothing in Windows that can call back may run inside `f`.
 fn with<R>(f: impl FnOnce(&mut Core) -> R) -> Option<R> {
     CORE.try_with(|c| c.try_borrow_mut().ok().and_then(|mut c| c.as_mut().map(f))).ok().flatten()
+}
+
+fn listener<R>(f: impl FnOnce(&Listener) -> R) -> Option<R> {
+    LISTENER.with_borrow(|l| l.as_ref().map(f))
+}
+
+/// Hands an event from the listener's threads to this one.
+fn pass_on(hwnd: isize, event: Event) {
+    let (msg, wp, lp) = match event {
+        Event::Active(_) => return, // the app goes first, so it always is
+        Event::Hold(held) => (WM_HOLD, held as usize, 0),
+        Event::Fired { gesture, id, .. } => {
+            (WM_FIRED, Gesture::ALL.iter().position(|&g| g == gesture).unwrap_or(0), id as isize)
+        }
+        Event::Fingers => (WM_FINGERS, 0, 0),
+        Event::Touchpad(here) => (WM_TOUCHPAD, here as usize, 0),
+        Event::Listening(works) => (WM_LISTENING, works as usize, 0),
+        Event::Volume { level, muted, moved } => {
+            (WM_VOLUME, level.map_or(UNKNOWN, |l| l as usize), muted as isize | (moved as isize) << 1)
+        }
+        Event::Playing { id } => (WM_MEDIA, id as usize, 0),
+    };
+    post(hwnd as HWND, msg, wp, lp);
 }
 
 impl Core {
@@ -201,7 +230,7 @@ pub fn run() {
             hwnd,
             settings,
             startup: store::starts_with_windows(),
-            touchpad: ptp::present(),
+            touchpad: voidpad_core::touchpad_present(),
             listening: true,
             held: false,
             result: None,
@@ -212,9 +241,8 @@ pub fn run() {
             unreadable: loaded.unreadable,
             quitting: false,
         }));
-        audio::start(hwnd as isize, WM_VOLUME, input::volume_keys);
-        media::start(hwnd as isize, WM_MEDIA);
-        let listener = input::start(hwnd as isize, settings);
+        let main = hwnd as isize;
+        LISTENER.set(voidpad_core::start(Options::new(Role::App, settings), move |e| pass_on(main, e)));
         add_tray_icon();
         save();
         if loaded.first_run || !has("--tray") {
@@ -228,8 +256,7 @@ pub fn run() {
         }
 
         save();
-        input::stop();
-        WaitForSingleObject(listener.as_raw_handle() as HANDLE, 1000);
+        drop(LISTENER.take());
         osd::close();
         tray(NIM_DELETE);
         gfx::shutdown(gdiplus);
@@ -243,7 +270,7 @@ pub fn run() {
 // ---- The settings window ---------------------------------------------------------
 
 fn open_window() {
-    input::watch(true);
+    listener(|l| l.watch(true));
     if let Some(m) = with(|c| c.model()) {
         ui::open(m);
     }
@@ -267,7 +294,7 @@ fn changed(change: Change) {
                 let waiting = std::mem::replace(&mut c.unsaved, true);
                 (!waiting).then_some(c.hwnd)
             });
-            input::configure(s);
+            listener(|l| l.configure(s));
             tray(NIM_MODIFY);
             // Dragging the slider changes a lot in a short time.
             if let Some(hwnd) = hwnd.flatten() {
@@ -303,7 +330,7 @@ fn window_active() {
     // The user may have switched it off in Task Manager meanwhile.
     let startup = store::starts_with_windows();
     let changed = with(|c| std::mem::replace(&mut c.startup, startup) != startup);
-    input::refresh_hooks();
+    listener(|l| l.refresh_hooks());
     if changed == Some(true) {
         refresh_window();
     }
@@ -311,7 +338,7 @@ fn window_active() {
 
 /// The window was closed. The first time, tell where VoidPad went.
 fn window_closed() {
-    input::watch(false);
+    listener(|l| l.watch(false));
     let first = with(|c| {
         let first = !c.quitting && !c.settings.tray_hint_seen;
         if first {
@@ -372,7 +399,7 @@ fn fired(gesture: usize, id: u32) {
 
 fn volume(level: usize, flags: isize) {
     let (muted, moved) = (flags & 1 != 0, flags & 2 != 0);
-    let known = level != audio::UNKNOWN;
+    let known = level != UNKNOWN;
     let result = match (known, muted) {
         (true, true) if moved => format!("Volume {level}%, muted"),
         (true, true) => "Muted".into(),
@@ -387,7 +414,7 @@ fn volume(level: usize, flags: isize) {
 
 fn playing(id: u32) {
     let action = with(|c| c.asked.filter(|a| a.0 == id && now_ms().saturating_sub(a.2) < 3000)).flatten().map(|a| a.1);
-    let (Some(action), Some(now)) = (action, media::answer()) else { return };
+    let (Some(action), Some(now)) = (action, voidpad_core::now_playing()) else { return };
     let song = now.title;
     let by = if now.artist.is_empty() { String::new() } else { format!(" by {}", now.artist) };
     let (symbol, title, detail, result) = if action == Action::PlayPause {
@@ -510,7 +537,7 @@ fn quit() {
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        input::UI_HOLD => {
+        WM_HOLD => {
             let held = wp == 1;
             with(|c| {
                 c.held = held;
@@ -523,17 +550,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             refresh_window();
         }
-        input::UI_FIRED => fired(wp, lp as u32),
-        input::UI_LIVE => {
-            if let Some(f) = input::live_frame() {
+        WM_FIRED => fired(wp, lp as u32),
+        WM_FINGERS => {
+            if let Some(f) = listener(|l| l.fingers()).flatten() {
                 ui::frame(f);
             }
         }
-        input::UI_TOUCHPAD => {
+        WM_TOUCHPAD => {
             with(|c| c.touchpad = wp == 1);
             refresh_window();
         }
-        input::UI_LISTENING => {
+        WM_LISTENING => {
             if with(|c| std::mem::replace(&mut c.listening, wp == 1) != (wp == 1)) == Some(true) {
                 refresh_window();
             }
