@@ -1,309 +1,232 @@
-//! On-screen feedback: a small dark pill near the bottom of the screen that
-//! fades in, shows what VoidPad just did, and fades out. Click-through and it
-//! never takes focus.
+//! The pill at the bottom of the screen that shows what a gesture did. It never
+//! takes the focus or a click.
 
-use super::gfx::{self, Align, Canvas, Font, argb, rgb};
-use super::util::{now_ms, wide};
-use crate::gesture::Action;
+use super::gfx::{Align, Bitmap, Canvas, Text};
+use super::paint::{Symbol, symbol};
+use super::system;
+use super::util::{instance, now_ms, wide};
+use crate::live::Glide;
+use crate::theme::Theme;
+use crate::view::{Measure, Rect, Style};
+use std::cell::RefCell;
+use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::Graphics::GdiPlus::*;
-use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS: &str = "VoidPadFeedback";
-const TIMER_ANIM: usize = 1;
-const TIMER_LEVEL: usize = 2;
+const TIMER: usize = 1;
 const FADE_IN_MS: u64 = 110;
-const HOLD_MS: u64 = 1100;
 const FADE_OUT_MS: u64 = 240;
-const PIXEL_FORMAT_32BPP_PARGB: i32 = 0xE200B;
 
-pub struct Osd {
+const HEIGHT: f32 = 60.0;
+const VOLUME_WIDTH: f32 = 280.0;
+const MAX_TEXT: f32 = 340.0;
+/// Room for the shadow around the pill.
+const MARGIN: f32 = 26.0;
+/// Between the pill and the taskbar.
+const LIFT: f32 = 36.0;
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Message {
+    /// A later message with the same id replaces this one, unless it is already gone.
+    pub id: u32,
+    pub symbol: Symbol,
+    pub title: String,
+    pub detail: String,
+    /// Shows a bar and a number instead of the texts.
+    pub level: Option<f32>,
+    pub stay_ms: u64,
+}
+
+struct Pill {
     hwnd: HWND,
-    action: Option<Action>,
-    level: Option<(f32, bool)>,
-    shown_at: u64,
-    pos: POINT,
-    size: SIZE,
-    scale: f32,
-    mem_dc: HDC,
-    bmp: HBITMAP,
-    old_bmp: HGDIOBJ,
-    bits: *mut u8,
-}
-
-impl Osd {
-    pub fn new(hinst: HINSTANCE) -> Osd {
-        unsafe {
-            let cls = wide(CLASS);
-            let wc = WNDCLASSW {
-                lpfnWndProc: Some(osd_proc),
-                hInstance: hinst,
-                lpszClassName: cls.as_ptr(),
-                hCursor: std::ptr::null_mut(),
-                ..std::mem::zeroed()
-            };
-            RegisterClassW(&wc);
-            let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                cls.as_ptr(),
-                wide("VoidPad").as_ptr(),
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                hinst,
-                std::ptr::null(),
-            );
-            Osd {
-                hwnd,
-                action: None,
-                level: None,
-                shown_at: 0,
-                pos: POINT { x: 0, y: 0 },
-                size: SIZE { cx: 0, cy: 0 },
-                scale: 1.0,
-                mem_dc: std::ptr::null_mut(),
-                bmp: std::ptr::null_mut(),
-                old_bmp: std::ptr::null_mut(),
-                bits: std::ptr::null_mut(),
-            }
-        }
-    }
-
-    pub fn show(&mut self, a: Action) {
-        self.action = Some(a);
-        let volume = matches!(a, Action::VolUp | Action::VolDown);
-        if !volume {
-            self.level = None;
-        }
-        let now = now_ms();
-        // Keep a pill that is already fully visible from flickering.
-        let age = now.saturating_sub(self.shown_at);
-        self.shown_at = if self.visible() && age >= FADE_IN_MS { now - FADE_IN_MS } else { now };
-        self.place();
-        self.render();
-        self.update_alpha();
-        unsafe {
-            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-            SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            SetTimer(self.hwnd, TIMER_ANIM, 15, None);
-            if volume {
-                // The key press reaches the audio service a moment later.
-                SetTimer(self.hwnd, TIMER_LEVEL, 70, None);
-            }
-        }
-    }
-
-    fn visible(&self) -> bool {
-        self.action.is_some() && now_ms().saturating_sub(self.shown_at) < FADE_IN_MS + HOLD_MS + FADE_OUT_MS
-    }
-
-    fn place(&mut self) {
-        unsafe {
-            let mut pt = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut pt);
-            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-            let mut mi: MONITORINFO = std::mem::zeroed();
-            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            GetMonitorInfoW(mon, &mut mi);
-            let (mut dx, mut dy) = (96u32, 96u32);
-            if GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) < 0 {
-                dx = 96;
-            }
-            let scale = dx as f32 / 96.0;
-            let w = (300.0 * scale).round() as i32;
-            let h = (96.0 * scale).round() as i32;
-            let wa = mi.rcWork;
-            let x = wa.left + (wa.right - wa.left - w) / 2;
-            let y = wa.bottom - h - (36.0 * scale) as i32;
-            if scale != self.scale || w != self.size.cx || h != self.size.cy {
-                self.free_surface();
-            }
-            self.scale = scale;
-            self.pos = POINT { x, y };
-            self.size = SIZE { cx: w, cy: h };
-            if self.mem_dc.is_null() {
-                self.alloc_surface();
-            }
-        }
-    }
-
-    fn alloc_surface(&mut self) {
-        unsafe {
-            let screen = GetDC(std::ptr::null_mut());
-            self.mem_dc = CreateCompatibleDC(screen);
-            ReleaseDC(std::ptr::null_mut(), screen);
-            let mut bi: BITMAPINFO = std::mem::zeroed();
-            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bi.bmiHeader.biWidth = self.size.cx;
-            bi.bmiHeader.biHeight = -self.size.cy; // top-down
-            bi.bmiHeader.biPlanes = 1;
-            bi.bmiHeader.biBitCount = 32;
-            let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            self.bmp = CreateDIBSection(self.mem_dc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
-            self.bits = bits as *mut u8;
-            self.old_bmp = SelectObject(self.mem_dc, self.bmp);
-        }
-    }
-
-    fn free_surface(&mut self) {
-        unsafe {
-            if !self.mem_dc.is_null() {
-                SelectObject(self.mem_dc, self.old_bmp);
-                DeleteObject(self.bmp);
-                DeleteDC(self.mem_dc);
-            }
-        }
-        self.mem_dc = std::ptr::null_mut();
-        self.bmp = std::ptr::null_mut();
-        self.bits = std::ptr::null_mut();
-    }
-
-    fn render(&mut self) {
-        let Some(action) = self.action else { return };
-        if self.bits.is_null() {
-            return;
-        }
-        let (w, h) = (self.size.cx, self.size.cy);
-        unsafe {
-            std::ptr::write_bytes(self.bits, 0, (w * h * 4) as usize);
-            let mut bmp = std::ptr::null_mut();
-            if GdipCreateBitmapFromScan0(w, h, w * 4, PIXEL_FORMAT_32BPP_PARGB, self.bits, &mut bmp) != 0 {
-                return;
-            }
-            let mut g = std::ptr::null_mut();
-            GdipGetImageGraphicsContext(bmp as *mut GpImage, &mut g);
-            if let Some(c) = Canvas::from_graphics(g) {
-                draw(&c, action, self.level, self.scale, w as f32, h as f32);
-            }
-            GdipDisposeImage(bmp as *mut GpImage);
-        }
-    }
-
-    fn update_alpha(&self) -> bool {
-        let age = now_ms().saturating_sub(self.shown_at);
-        let (alpha, lift) = if age < FADE_IN_MS {
-            let t = age as f32 / FADE_IN_MS as f32;
-            (t, (1.0 - t) * 8.0)
-        } else if age < FADE_IN_MS + HOLD_MS {
-            (1.0, 0.0)
-        } else if age < FADE_IN_MS + HOLD_MS + FADE_OUT_MS {
-            (1.0 - (age - FADE_IN_MS - HOLD_MS) as f32 / FADE_OUT_MS as f32, 0.0)
-        } else {
-            (0.0, 0.0)
-        };
-        unsafe {
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: (alpha * 255.0).round() as u8,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            let pos = POINT { x: self.pos.x, y: self.pos.y + (lift * self.scale) as i32 };
-            let src = POINT { x: 0, y: 0 };
-            UpdateLayeredWindow(self.hwnd, std::ptr::null_mut(), &pos, &self.size, self.mem_dc, &src, 0, &blend, ULW_ALPHA);
-        }
-        alpha > 0.0
-    }
-
-    fn on_timer(&mut self, id: usize) {
-        unsafe {
-            if id == TIMER_LEVEL {
-                KillTimer(self.hwnd, TIMER_LEVEL);
-                self.level = super::audio::level();
-                self.render();
-                self.update_alpha();
-                return;
-            }
-            if !self.update_alpha() {
-                KillTimer(self.hwnd, TIMER_ANIM);
-                ShowWindow(self.hwnd, SW_HIDE);
-                self.action = None;
-            }
-        }
-    }
-}
-
-fn draw(c: &Canvas, action: Action, level: Option<(f32, bool)>, s: f32, w: f32, h: f32) {
-    let margin = 18.0 * s;
-    let (px, py, pw, ph) = (margin, margin, w - margin * 2.0, h - margin * 2.0);
-    let r = ph / 2.0;
-    // soft shadow
-    for i in 0..6 {
-        let k = (6 - i) as f32 * 2.2 * s;
-        c.fill_rrect(px - k, py - k + 3.0 * s, pw + k * 2.0, ph + k * 2.0, r + k, argb(10, 0, 0, 0));
-    }
-    c.fill_rrect(px, py, pw, ph, r, argb(244, 24, 25, 31));
-    c.stroke_rrect(px + 0.5, py + 0.5, pw - 1.0, ph - 1.0, r, argb(36, 255, 255, 255), 1.0);
-
-    // icon disc
-    let d = ph - 16.0 * s;
-    let (cx, cy) = (px + 8.0 * s + d / 2.0, py + ph / 2.0);
-    c.fill_circle(cx, cy, d / 2.0, rgb(0xF4F4F6));
-    let ink = rgb(0x15161B);
-    let gs = d * 0.5;
-    match action {
-        Action::Next => gfx::glyph_next(c, cx, cy, gs, ink),
-        Action::Prev => gfx::glyph_prev(c, cx, cy, gs, ink),
-        Action::PlayPause => gfx::glyph_play_pause(c, cx, cy, gs, ink),
-        Action::VolUp => gfx::glyph_volume(c, cx, cy, gs, ink, true),
-        Action::VolDown => gfx::glyph_volume(c, cx, cy, gs, ink, false),
-    }
-
-    let fams = ["Segoe UI Variable Text", "Segoe UI", "Tahoma", "Arial"];
-    let semi = ["Segoe UI Variable Text Semibold", "Segoe UI Semibold", "Segoe UI", "Tahoma", "Arial"];
-    let (Some(f_title), Some(f_sub)) = (Font::new(&semi, 15.0 * s, false), Font::new(&fams, 12.0 * s, false)) else { return };
-    let tx = cx + d / 2.0 + 14.0 * s;
-    let tw = px + pw - tx - 22.0 * s;
-    let volume = matches!(action, Action::VolUp | Action::VolDown);
-    if volume {
-        let title = match level {
-            Some((_, true)) => "Muted".to_string(),
-            Some((l, false)) => format!("Volume {}%", (l * 100.0).round() as i32),
-            None => action.label().to_string(),
-        };
-        c.text(&title, &f_title, tx, py + ph * 0.16, tw, ph * 0.38, rgb(0xF4F4F6), Align::Near);
-        let by = py + ph * 0.66;
-        let bh = 4.0 * s;
-        c.fill_rrect(tx, by, tw, bh, bh / 2.0, argb(46, 255, 255, 255));
-        if let Some((l, m)) = level {
-            let fw = (tw * l.clamp(0.0, 1.0)).max(bh);
-            c.fill_rrect(tx, by, fw, bh, bh / 2.0, if m { rgb(0x80848E) } else { rgb(0xA99CFF) });
-        }
-    } else {
-        c.text(action.label(), &f_title, tx, py + ph * 0.14, tw, ph * 0.4, rgb(0xF4F4F6), Align::Near);
-        c.text("VoidPad", &f_sub, tx, py + ph * 0.52, tw, ph * 0.32, rgb(0x9A9FA9), Align::Near);
-    }
+    message: Option<Message>,
+    picture: Option<Bitmap>,
+    at: POINT,
+    opacity: Glide,
+    hide_at: u64,
+    hiding: bool,
+    /// The highest id so far.
+    last_id: u32,
 }
 
 thread_local! {
-    static OSD: std::cell::Cell<*mut Osd> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+    static PILL: RefCell<Option<Pill>> = const { RefCell::new(None) };
 }
 
-/// The OSD lives for the whole app; its window procedure finds it here.
-pub fn install(osd: Box<Osd>) -> &'static mut Osd {
-    let p = Box::into_raw(osd);
-    OSD.with(|c| c.set(p));
-    unsafe { &mut *p }
-}
-
-unsafe extern "system" fn osd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+fn create() -> HWND {
+    let class = wide(CLASS);
     unsafe {
-        if msg == WM_TIMER {
-            let p = OSD.with(|c| c.get());
-            if !p.is_null() {
-                (*p).on_timer(wp);
-            }
-            return 0;
-        }
-        if msg == WM_NCHITTEST {
-            return HTTRANSPARENT as LRESULT;
-        }
-        DefWindowProcW(hwnd, msg, wp, lp)
+        let wc = WNDCLASSW { lpfnWndProc: Some(proc), hInstance: instance(), lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+        RegisterClassW(&wc);
+        let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        CreateWindowExW(ex, class.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), instance(), null())
     }
+}
+
+pub fn show(m: Message) {
+    if PILL.with_borrow(|p| p.is_none()) {
+        let hwnd = create();
+        if hwnd.is_null() {
+            return;
+        }
+        let pill = Pill {
+            hwnd,
+            message: None,
+            picture: None,
+            at: POINT { x: 0, y: 0 },
+            opacity: Glide::at(0.0),
+            hide_at: 0,
+            hiding: false,
+            last_id: 0,
+        };
+        PILL.set(Some(pill));
+    }
+    let screen = system::screen_at_cursor();
+    let hwnd = PILL.with_borrow_mut(|p| {
+        let p = p.as_mut()?;
+        let now = now_ms();
+        if m.id != 0 {
+            let same = !p.hiding && p.message.as_ref().is_some_and(|old| old.id == m.id);
+            if m.id <= p.last_id && !same {
+                return None; // news about something that is no longer on the screen
+            }
+            p.last_id = m.id;
+        }
+        let picture = draw(&m, &system::theme(), screen.scale)?;
+        let work = screen.work;
+        p.at = POINT {
+            x: work.left + (work.right - work.left - picture.w) / 2,
+            y: work.bottom - ((LIFT + HEIGHT + MARGIN) * screen.scale).round() as i32,
+        };
+        p.picture = Some(picture);
+        p.hide_at = now + m.stay_ms;
+        p.message = Some(m);
+        p.hiding = false;
+        p.opacity.go(now, 1.0, if system::animations() { FADE_IN_MS } else { 0 });
+        p.present(now);
+        Some(p.hwnd)
+    });
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            SetTimer(hwnd, TIMER, 15, None);
+            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+}
+
+pub fn close() {
+    if let Some(p) = PILL.take() {
+        unsafe { DestroyWindow(p.hwnd) };
+    }
+}
+
+impl Pill {
+    fn present(&self, now: u64) {
+        let Some(pic) = &self.picture else { return };
+        let size = SIZE { cx: pic.w, cy: pic.h };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: (self.opacity.get(now) * 255.0).round() as u8,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let zero = POINT { x: 0, y: 0 };
+        unsafe { UpdateLayeredWindow(self.hwnd, null_mut(), &self.at, &size, pic.dc, &zero, 0, &blend, ULW_ALPHA) };
+    }
+
+    /// Returns what the timer should do next: how long to wait, or `None` to hide.
+    fn step(&mut self) -> Option<u32> {
+        let now = now_ms();
+        if now >= self.hide_at && !self.hiding {
+            self.hiding = true;
+            self.opacity.go(now, 0.0, if system::animations() { FADE_OUT_MS } else { 0 });
+        }
+        self.present(now);
+        if self.hiding {
+            return (self.opacity.get(now) > 0.0).then_some(15);
+        }
+        let full = self.opacity.get(now) >= 1.0;
+        Some(if full { (self.hide_at.saturating_sub(now) as u32).max(1) } else { 15 })
+    }
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER if wp == TIMER => {
+            let next = PILL.with(|p| p.try_borrow_mut().ok().and_then(|mut p| p.as_mut().map(|p| p.step())));
+            unsafe {
+                match next {
+                    Some(Some(ms)) => {
+                        SetTimer(hwnd, TIMER, ms, None);
+                    }
+                    Some(None) => {
+                        KillTimer(hwnd, TIMER);
+                        ShowWindow(hwnd, SW_HIDE);
+                    }
+                    None => {}
+                }
+            }
+            0
+        }
+        WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// Draws the pill with its shadow.
+pub fn draw(m: &Message, t: &Theme, scale: f32) -> Option<Bitmap> {
+    let text = Text::new(scale, true);
+    let title = text.fit(&m.title, Style::Label, MAX_TEXT);
+    let detail = text.fit(&m.detail, Style::Note, MAX_TEXT);
+    let words = text.width(&title, Style::Label).max(text.width(&detail, Style::Note));
+    let w = if m.level.is_some() { VOLUME_WIDTH } else { (10.0 + 40.0 + 13.0 + words + 24.0).ceil() };
+    let px = |v: f32| (v * scale).ceil() as i32;
+    let mut picture = Bitmap::new(px(w + MARGIN * 2.0), px(HEIGHT + MARGIN * 2.0))?;
+
+    let pill = Rect::new(MARGIN, MARGIN, w, HEIGHT);
+    let tile = Rect::new(pill.x + 10.0, pill.y + 10.0, 40.0, 40.0);
+    let x = tile.right() + 13.0;
+    let middle = pill.y + HEIGHT / 2.0;
+    {
+        let c = Canvas::see_through(&mut picture, scale)?;
+        c.clear();
+        if !t.high_contrast {
+            c.shadow(pill, 18.0, t.shadow, 0.42, 18.0, 6.0);
+        }
+        c.rounded(pill, 18.0, t.pill);
+        c.border(pill, 18.0, t.pill_line, if t.high_contrast { 2.0 } else { 1.5 });
+        c.rounded(tile, 9.0, if m.symbol == Symbol::Muted { t.tile_muted } else { t.accent });
+        symbol(&c, m.symbol, tile.center(), 17.0, t.on_accent);
+        if let Some(level) = m.level {
+            let bar = Rect::new(x, middle - 3.0, pill.right() - 62.0 - x, 6.0);
+            c.rounded(bar, 3.0, t.track);
+            if level > 0.0 {
+                let fill = if m.symbol == Symbol::Muted { t.tile_muted } else { t.accent };
+                c.rounded(Rect { w: (bar.w * level.min(1.0)).max(6.0), ..bar }, 3.0, fill);
+            }
+        }
+    }
+    let dc = picture.dc;
+    if let Some(level) = m.level {
+        let number = format!("{}", (level * 100.0).round());
+        text.draw(dc, &number, pill.right() - 20.0, middle + 5.5, Style::Key, t.ink, Align::Right);
+    } else if detail.is_empty() {
+        text.draw(dc, &title, x, middle + 5.0, Style::Label, t.ink, Align::Left);
+    } else {
+        text.draw(dc, &title, x, middle - 3.0, Style::Label, t.ink, Align::Left);
+        text.draw(dc, &detail, x, middle + 15.0, Style::Note, t.ink2, Align::Left);
+    }
+    // GDI text leaves holes in the alpha channel. The pill is solid there.
+    let row = picture.w as usize;
+    let (left, right) = (px(x) as usize - 2, (px(pill.right() - 18.0) as usize).min(row));
+    let (top, bottom) = (px(pill.y + 4.0) as usize, px(pill.bottom() - 4.0) as usize);
+    for line in picture.pixels().chunks_exact_mut(row).take(bottom).skip(top) {
+        for p in &mut line[left..right] {
+            *p |= 0xFF00_0000;
+        }
+    }
+    Some(picture)
 }

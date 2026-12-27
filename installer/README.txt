@@ -1,11 +1,18 @@
-VoidPad 1.0.0 - your touchpad as music controls
+VoidPad 1.1.0 - your touchpad as music controls
 
-Hold Caps Lock (or the key you pick in settings), then:
+Hold Caps Lock, then:
   Swipe left / right   previous / next track
-  Tap or click         play / pause
   Swipe up / down      volume
+  Tap                  play / pause
+  Two-finger tap       mute
 
-A quick tap of Caps Lock on its own still works as Caps Lock.
-Use one or two fingers; three- and four-finger swipes belong to Windows.
-Click the tray icon to open settings. Right-click it to pause or quit.
-Settings are saved in %APPDATA%\VoidPad\settings.ini.
+You can pick another key, and another action for every gesture, in the
+settings. A quick press of Caps Lock on its own still works as Caps Lock.
+
+With a mouse, hold the key and move the mouse, turn the wheel, click or
+right-click.
+
+Click the tray icon, next to the clock, to open the settings. Right-click it
+to turn gestures off or to quit VoidPad.
+
+Your settings are in %APPDATA%\VoidPad\settings.ini.

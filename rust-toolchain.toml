@@ -1,0 +1,10 @@
+# The same compiler everywhere, so that the exe that was tested is the exe people get.
+#
+# Before changing the version: newer ones (1.101 for sure) use thread-local storage in a
+# way that the mingw-w64 linker of Ubuntu 24.04 gets wrong. Such an exe runs in Wine but
+# crashes at once on Windows. tools/check_exe.py finds this, and so does the CI job "installed".
+[toolchain]
+channel = "1.97.0"
+profile = "minimal"
+components = ["clippy"]
+targets = ["x86_64-pc-windows-gnu"]

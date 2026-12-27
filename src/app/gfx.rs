@@ -1,20 +1,22 @@
-#![allow(dead_code)]
-//! Tiny safe-ish wrapper over the GDI+ flat API: anti-aliased shapes and text
-//! for the settings window and the on-screen feedback pill.
+//! Drawing: GDI+ for smooth shapes and GDI for text, because Windows' own text
+//! is sharper. All positions are in 96-DPI pixels; `Canvas` and `Text` scale them.
 
 use super::util::wide;
-use windows_sys::Win32::Graphics::Gdi::HDC;
+use crate::theme::Color;
+use crate::view::{Measure, Rect, Style};
+use crate::wordmark::Step;
+use std::ptr::null_mut;
+use windows_sys::Win32::Foundation::{POINT, SIZE};
+use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::*;
+
+const PIXEL_FORMAT_32BPP_PARGB: i32 = 0x000E_200B;
 
 pub fn startup() -> usize {
     let mut token = 0usize;
-    let input = GdiplusStartupInput {
-        GdiplusVersion: 1,
-        DebugEventCallback: 0,
-        SuppressBackgroundThread: 0,
-        SuppressExternalCodecs: 1,
-    };
-    unsafe { GdiplusStartup(&mut token, &input, std::ptr::null_mut()) };
+    let input =
+        GdiplusStartupInput { GdiplusVersion: 1, DebugEventCallback: 0, SuppressBackgroundThread: 0, SuppressExternalCodecs: 1 };
+    unsafe { GdiplusStartup(&mut token, &input, null_mut()) };
     token
 }
 
@@ -24,320 +26,459 @@ pub fn shutdown(token: usize) {
     }
 }
 
-pub const fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
-    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
-}
-pub const fn rgb(hex: u32) -> u32 {
-    0xFF00_0000 | hex
-}
-pub fn with_alpha(c: u32, a: f32) -> u32 {
-    let base = ((c >> 24) & 0xFF) as f32;
-    let na = (base * a.clamp(0.0, 1.0)).round() as u32;
-    (na << 24) | (c & 0x00FF_FFFF)
-}
-/// Linear mix of two ARGB colours.
-pub fn mix(a: u32, b: u32, t: f32) -> u32 {
-    let t = t.clamp(0.0, 1.0);
-    let ch = |s: u32| -> u32 {
-        let x = ((a >> s) & 0xFF) as f32;
-        let y = ((b >> s) & 0xFF) as f32;
-        ((x + (y - x) * t).round() as u32) << s
-    };
-    ch(24) | ch(16) | ch(8) | ch(0)
+pub fn colorref(c: Color) -> u32 {
+    ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
 }
 
-pub struct Font {
-    family: *mut GpFontFamily,
-    font: *mut GpFont,
+// ---- Pictures in memory ------------------------------------------------------
+
+/// A 32-bit picture that GDI, GDI+ and the program itself can draw on.
+pub struct Bitmap {
+    pub dc: HDC,
+    handle: HBITMAP,
+    old: HGDIOBJ,
+    bits: *mut u32,
+    pub w: i32,
+    pub h: i32,
 }
 
-impl Font {
-    /// Tries each family name in turn, so Windows 11's Segoe UI Variable is
-    /// used where it exists and Segoe UI elsewhere.
-    pub fn new(families: &[&str], px: f32, bold: bool) -> Option<Font> {
-        for name in families {
-            let w = wide(name);
-            let mut fam = std::ptr::null_mut();
-            unsafe {
-                if GdipCreateFontFamilyFromName(w.as_ptr(), std::ptr::null_mut(), &mut fam) == 0 && !fam.is_null() {
-                    let mut font = std::ptr::null_mut();
-                    let style = if bold { FontStyleBold } else { FontStyleRegular };
-                    let mut st = GdipCreateFont(fam, px, style, UnitPixel, &mut font);
-                    if st != 0 && bold {
-                        st = GdipCreateFont(fam, px, FontStyleRegular, UnitPixel, &mut font);
-                    }
-                    if st == 0 && !font.is_null() {
-                        return Some(Font { family: fam, font });
-                    }
-                    GdipDeleteFontFamily(fam);
-                }
+impl Bitmap {
+    pub fn new(w: i32, h: i32) -> Option<Bitmap> {
+        let (w, h) = (w.max(1), h.max(1));
+        unsafe {
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top row first
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..info.bmiHeader
+            };
+            let dc = CreateCompatibleDC(null_mut());
+            let mut bits = null_mut();
+            let handle = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if dc.is_null() || handle.is_null() || bits.is_null() {
+                DeleteObject(handle);
+                DeleteDC(dc);
+                return None;
             }
+            let old = SelectObject(dc, handle);
+            Some(Bitmap { dc, handle, old, bits: bits as _, w, h })
         }
-        None
+    }
+
+    pub fn pixels(&mut self) -> &mut [u32] {
+        unsafe {
+            GdiFlush();
+            std::slice::from_raw_parts_mut(self.bits, (self.w * self.h) as usize)
+        }
     }
 }
 
-impl Drop for Font {
+impl Drop for Bitmap {
     fn drop(&mut self) {
         unsafe {
-            GdipDeleteFont(self.font);
-            GdipDeleteFontFamily(self.family);
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.handle);
+            DeleteDC(self.dc);
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Align {
-    Near,
-    Center,
-    Far,
+// ---- Shapes --------------------------------------------------------------------
+
+struct Path(*mut GpPath);
+
+impl Path {
+    fn new() -> Path {
+        let mut p = null_mut();
+        // 1 = winding, so that overlapping outlines stay filled.
+        unsafe { GdipCreatePath(1, &mut p) };
+        Path(p)
+    }
+    fn rounded(r: Rect, radius: f32) -> Path {
+        let p = Path::new();
+        let d = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.01) * 2.0;
+        unsafe {
+            GdipAddPathArc(p.0, r.x, r.y, d, d, 180.0, 90.0);
+            GdipAddPathArc(p.0, r.right() - d, r.y, d, d, 270.0, 90.0);
+            GdipAddPathArc(p.0, r.right() - d, r.bottom() - d, d, d, 0.0, 90.0);
+            GdipAddPathArc(p.0, r.x, r.bottom() - d, d, d, 90.0, 90.0);
+            GdipClosePathFigure(p.0);
+        }
+        p
+    }
+}
+
+impl Drop for Path {
+    fn drop(&mut self) {
+        unsafe { GdipDeletePath(self.0) };
+    }
+}
+
+struct Brush(*mut GpBrush);
+
+impl Brush {
+    fn solid(c: Color) -> Brush {
+        let mut b = null_mut();
+        unsafe { GdipCreateSolidFill(c, &mut b) };
+        Brush(b as _)
+    }
+    /// Colours from one point to another, evenly spread or at the given places.
+    fn gradient(from: (f32, f32), to: (f32, f32), stops: &[(f32, Color)]) -> Brush {
+        let (a, b) = (PointF { X: from.0, Y: from.1 }, PointF { X: to.0, Y: to.1 });
+        let mut brush = null_mut();
+        let places: Vec<f32> = stops.iter().map(|s| s.0).collect();
+        let colors: Vec<u32> = stops.iter().map(|s| s.1).collect();
+        unsafe {
+            GdipCreateLineBrush(&a, &b, colors[0], colors[colors.len() - 1], WrapModeTileFlipXY, &mut brush);
+            GdipSetLinePresetBlend(brush, colors.as_ptr(), places.as_ptr(), colors.len() as i32);
+        }
+        Brush(brush as _)
+    }
+}
+
+impl Drop for Brush {
+    fn drop(&mut self) {
+        unsafe { GdipDeleteBrush(self.0) };
+    }
+}
+
+struct Pen(*mut GpPen);
+
+impl Pen {
+    /// A round pen. Its width scales with everything else.
+    fn new(c: Color, width: f32) -> Pen {
+        let mut p = null_mut();
+        unsafe {
+            GdipCreatePen1(c, width, UnitWorld, &mut p);
+            GdipSetPenLineCap197819(p, LineCapRound, LineCapRound, DashCapFlat);
+            GdipSetPenLineJoin(p, LineJoinRound);
+        }
+        Pen(p)
+    }
+}
+
+impl Drop for Pen {
+    fn drop(&mut self) {
+        unsafe { GdipDeletePen(self.0) };
+    }
 }
 
 pub struct Canvas {
     g: *mut GpGraphics,
-}
-
-impl Canvas {
-    pub fn from_hdc(hdc: HDC, cleartype: bool) -> Option<Canvas> {
-        let mut g = std::ptr::null_mut();
-        unsafe {
-            if GdipCreateFromHDC(hdc, &mut g) != 0 || g.is_null() {
-                return None;
-            }
-            GdipSetSmoothingMode(g, SmoothingModeAntiAlias8x8);
-            GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
-            GdipSetTextRenderingHint(
-                g,
-                if cleartype { TextRenderingHintClearTypeGridFit } else { TextRenderingHintAntiAliasGridFit },
-            );
-        }
-        Some(Canvas { g })
-    }
-
-    /// Wraps a GDI+ graphics object drawing into a bitmap with alpha.
-    pub fn from_graphics(g: *mut GpGraphics) -> Option<Canvas> {
-        if g.is_null() {
-            return None;
-        }
-        unsafe {
-            GdipSetSmoothingMode(g, SmoothingModeAntiAlias8x8);
-            GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
-            GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
-        }
-        Some(Canvas { g })
-    }
-
-    pub fn clear(&self, c: u32) {
-        unsafe { GdipGraphicsClear(self.g, c) };
-    }
-
-    fn rr_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> *mut GpPath {
-        let mut p = std::ptr::null_mut();
-        unsafe {
-            GdipCreatePath(0, &mut p);
-            let r = r.min(w / 2.0).min(h / 2.0).max(0.01);
-            let d = r * 2.0;
-            GdipAddPathArc(p, x, y, d, d, 180.0, 90.0);
-            GdipAddPathArc(p, x + w - d, y, d, d, 270.0, 90.0);
-            GdipAddPathArc(p, x + w - d, y + h - d, d, d, 0.0, 90.0);
-            GdipAddPathArc(p, x, y + h - d, d, d, 90.0, 90.0);
-            GdipClosePathFigure(p);
-        }
-        p
-    }
-
-    pub fn fill_rrect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: u32) {
-        unsafe {
-            let p = Self::rr_path(x, y, w, h, r);
-            let mut b = std::ptr::null_mut();
-            GdipCreateSolidFill(c, &mut b);
-            GdipFillPath(self.g, b as *mut GpBrush, p);
-            GdipDeleteBrush(b as *mut GpBrush);
-            GdipDeletePath(p);
-        }
-    }
-
-    /// Vertical or diagonal gradient fill of a rounded rectangle.
-    pub fn fill_rrect_gradient(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c1: u32, c2: u32, horizontal: bool) {
-        unsafe {
-            let p = Self::rr_path(x, y, w, h, r);
-            let rect = RectF { X: x - 1.0, Y: y - 1.0, Width: w + 2.0, Height: h + 2.0 };
-            let mut b = std::ptr::null_mut();
-            // LinearGradientModeHorizontal = 0, Vertical = 1, ForwardDiagonal = 2
-            GdipCreateLineBrushFromRect(&rect, c1, c2, if horizontal { 0 } else { 2 }, WrapModeTileFlipXY, &mut b);
-            GdipFillPath(self.g, b as *mut GpBrush, p);
-            GdipDeleteBrush(b as *mut GpBrush);
-            GdipDeletePath(p);
-        }
-    }
-
-    pub fn stroke_rrect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: u32, width: f32) {
-        unsafe {
-            let p = Self::rr_path(x, y, w, h, r);
-            let mut pen = std::ptr::null_mut();
-            GdipCreatePen1(c, width, UnitPixel, &mut pen);
-            GdipDrawPath(self.g, pen, p);
-            GdipDeletePen(pen);
-            GdipDeletePath(p);
-        }
-    }
-
-    pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, c: u32) {
-        unsafe {
-            let mut b = std::ptr::null_mut();
-            GdipCreateSolidFill(c, &mut b);
-            GdipFillEllipse(self.g, b as *mut GpBrush, cx - r, cy - r, r * 2.0, r * 2.0);
-            GdipDeleteBrush(b as *mut GpBrush);
-        }
-    }
-
-    pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, c: u32, width: f32) {
-        unsafe {
-            let mut pen = std::ptr::null_mut();
-            GdipCreatePen1(c, width, UnitPixel, &mut pen);
-            GdipDrawEllipse(self.g, pen, cx - r, cy - r, r * 2.0, r * 2.0);
-            GdipDeletePen(pen);
-        }
-    }
-
-    pub fn arc(&self, cx: f32, cy: f32, r: f32, start: f32, sweep: f32, c: u32, width: f32) {
-        unsafe {
-            let mut pen = std::ptr::null_mut();
-            GdipCreatePen1(c, width, UnitPixel, &mut pen);
-            GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, 0);
-            GdipDrawArc(self.g, pen, cx - r, cy - r, r * 2.0, r * 2.0, start, sweep);
-            GdipDeletePen(pen);
-        }
-    }
-
-    pub fn line(&self, x1: f32, y1: f32, x2: f32, y2: f32, c: u32, width: f32) {
-        unsafe {
-            let mut pen = std::ptr::null_mut();
-            GdipCreatePen1(c, width, UnitPixel, &mut pen);
-            GdipSetPenLineCap197819(pen, LineCapRound, LineCapRound, 0);
-            GdipDrawLine(self.g, pen, x1, y1, x2, y2);
-            GdipDeletePen(pen);
-        }
-    }
-
-    pub fn polygon(&self, pts: &[(f32, f32)], c: u32) {
-        let v: Vec<PointF> = pts.iter().map(|&(x, y)| PointF { X: x, Y: y }).collect();
-        unsafe {
-            let mut b = std::ptr::null_mut();
-            GdipCreateSolidFill(c, &mut b);
-            GdipFillPolygon(self.g, b as *mut GpBrush, v.as_ptr(), v.len() as i32, 0);
-            GdipDeleteBrush(b as *mut GpBrush);
-        }
-    }
-
-    pub fn rect(&self, x: f32, y: f32, w: f32, h: f32, c: u32) {
-        unsafe {
-            let mut b = std::ptr::null_mut();
-            GdipCreateSolidFill(c, &mut b);
-            GdipFillRectangle(self.g, b as *mut GpBrush, x, y, w, h);
-            GdipDeleteBrush(b as *mut GpBrush);
-        }
-    }
-
-    /// Single-line text in a box, trimmed with an ellipsis if it does not fit.
-    pub fn text(&self, s: &str, font: &Font, x: f32, y: f32, w: f32, h: f32, c: u32, halign: Align) {
-        let ws: Vec<u16> = s.encode_utf16().collect();
-        unsafe {
-            let mut fmt = std::ptr::null_mut();
-            GdipCreateStringFormat(0, 0, &mut fmt);
-            let a = match halign {
-                Align::Near => 0,
-                Align::Center => StringAlignmentCenter,
-                Align::Far => 2,
-            };
-            GdipSetStringFormatAlign(fmt, a);
-            GdipSetStringFormatLineAlign(fmt, StringAlignmentCenter);
-            GdipSetStringFormatFlags(fmt, StringFormatFlagsNoWrap);
-            GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter);
-            let mut b = std::ptr::null_mut();
-            GdipCreateSolidFill(c, &mut b);
-            let r = RectF { X: x, Y: y, Width: w, Height: h };
-            GdipDrawString(self.g, ws.as_ptr(), ws.len() as i32, font.font, &r, fmt, b as *const GpBrush);
-            GdipDeleteBrush(b as *mut GpBrush);
-            GdipDeleteStringFormat(fmt);
-        }
-    }
-
-    pub fn measure(&self, s: &str, font: &Font) -> f32 {
-        let ws: Vec<u16> = s.encode_utf16().collect();
-        unsafe {
-            let mut fmt = std::ptr::null_mut();
-            GdipCreateStringFormat(0, 0, &mut fmt);
-            GdipSetStringFormatFlags(fmt, StringFormatFlagsNoWrap);
-            let layout = RectF { X: 0.0, Y: 0.0, Width: 10000.0, Height: 1000.0 };
-            let mut out = RectF { X: 0.0, Y: 0.0, Width: 0.0, Height: 0.0 };
-            GdipMeasureString(self.g, ws.as_ptr(), ws.len() as i32, font.font, &layout, fmt, &mut out, std::ptr::null_mut(), std::ptr::null_mut());
-            GdipDeleteStringFormat(fmt);
-            out.Width
-        }
-    }
+    image: *mut GpBitmap,
+    scale: f32,
 }
 
 impl Drop for Canvas {
     fn drop(&mut self) {
-        unsafe { GdipDeleteGraphics(self.g) };
+        unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+            GdipDeleteGraphics(self.g);
+            if !self.image.is_null() {
+                GdipDisposeImage(self.image as _);
+            }
+        }
     }
 }
 
-// ---- Glyphs drawn as shapes, so they look the same on every Windows build ----
+impl Canvas {
+    pub fn new(dc: HDC, scale: f32) -> Option<Canvas> {
+        let mut g = null_mut();
+        unsafe {
+            GdiFlush();
+            GdipCreateFromHDC(dc, &mut g);
+            Canvas::with(g, null_mut(), scale)
+        }
+    }
 
-pub fn glyph_play(c: &Canvas, cx: f32, cy: f32, s: f32, col: u32) {
-    c.polygon(&[(cx - s * 0.32, cy - s * 0.42), (cx + s * 0.45, cy), (cx - s * 0.32, cy + s * 0.42)], col);
-}
+    /// Draws on a picture and keeps how see-through it is.
+    pub fn see_through(b: &mut Bitmap, scale: f32) -> Option<Canvas> {
+        let (mut image, mut g) = (null_mut(), null_mut());
+        let (w, h) = (b.w, b.h);
+        let bits = b.pixels().as_mut_ptr() as *const u8;
+        unsafe {
+            GdipCreateBitmapFromScan0(w, h, w * 4, PIXEL_FORMAT_32BPP_PARGB, bits, &mut image);
+            GdipGetImageGraphicsContext(image as _, &mut g);
+            Canvas::with(g, image, scale)
+        }
+    }
 
-pub fn glyph_pause(c: &Canvas, cx: f32, cy: f32, s: f32, col: u32) {
-    let w = s * 0.22;
-    let h = s * 0.8;
-    c.fill_rrect(cx - s * 0.32, cy - h / 2.0, w, h, w * 0.3, col);
-    c.fill_rrect(cx + s * 0.1, cy - h / 2.0, w, h, w * 0.3, col);
-}
+    unsafe fn with(g: *mut GpGraphics, image: *mut GpBitmap, scale: f32) -> Option<Canvas> {
+        unsafe {
+            if g.is_null() {
+                if !image.is_null() {
+                    GdipDisposeImage(image as _);
+                }
+                return None;
+            }
+            GdipSetSmoothingMode(g, SmoothingModeAntiAlias8x8);
+            GdipSetPixelOffsetMode(g, PixelOffsetModeHighQuality);
+            GdipScaleWorldTransform(g, scale, scale, MatrixOrderPrepend);
+        }
+        Some(Canvas { g, image, scale })
+    }
 
-pub fn glyph_play_pause(c: &Canvas, cx: f32, cy: f32, s: f32, col: u32) {
-    glyph_play(c, cx - s * 0.22, cy, s * 0.75, col);
-    let w = s * 0.12;
-    let h = s * 0.6;
-    c.fill_rrect(cx + s * 0.2, cy - h / 2.0, w, h, w * 0.3, col);
-    c.fill_rrect(cx + s * 0.4, cy - h / 2.0, w, h, w * 0.3, col);
-}
+    /// Moves the edges onto whole pixels, so that straight lines are sharp.
+    fn snap(&self, r: Rect) -> Rect {
+        let s = |v: f32| (v * self.scale).round() / self.scale;
+        Rect::new(s(r.x), s(r.y), s(r.right()) - s(r.x), s(r.bottom()) - s(r.y))
+    }
 
-pub fn glyph_next(c: &Canvas, cx: f32, cy: f32, s: f32, col: u32) {
-    let h = s * 0.7;
-    c.polygon(&[(cx - s * 0.38, cy - h / 2.0), (cx + s * 0.18, cy), (cx - s * 0.38, cy + h / 2.0)], col);
-    let w = s * 0.14;
-    c.fill_rrect(cx + s * 0.22, cy - h / 2.0, w, h, w * 0.35, col);
-}
+    fn fill(&self, p: &Path, b: &Brush) {
+        unsafe { GdipFillPath(self.g, b.0, p.0) };
+    }
 
-pub fn glyph_prev(c: &Canvas, cx: f32, cy: f32, s: f32, col: u32) {
-    let h = s * 0.7;
-    c.polygon(&[(cx + s * 0.38, cy - h / 2.0), (cx - s * 0.18, cy), (cx + s * 0.38, cy + h / 2.0)], col);
-    let w = s * 0.14;
-    c.fill_rrect(cx - s * 0.36, cy - h / 2.0, w, h, w * 0.35, col);
-}
+    /// Fills everything with transparent black.
+    pub fn clear(&self) {
+        unsafe { GdipGraphicsClear(self.g, 0) };
+    }
 
-pub fn glyph_volume(c: &Canvas, cx: f32, cy: f32, s: f32, col: u32, up: bool) {
-    let x0 = cx - s * 0.42;
-    c.fill_rrect(x0, cy - s * 0.15, s * 0.2, s * 0.3, s * 0.04, col);
-    c.polygon(&[(x0 + s * 0.12, cy - s * 0.15), (x0 + s * 0.42, cy - s * 0.4), (x0 + s * 0.42, cy + s * 0.4), (x0 + s * 0.12, cy + s * 0.15)], col);
-    let sw = (s * 0.09).max(1.2);
-    c.arc(cx + s * 0.02, cy, s * 0.2, -45.0, 90.0, col, sw);
-    if up {
-        c.arc(cx + s * 0.02, cy, s * 0.38, -45.0, 90.0, col, sw);
+    pub fn rect(&self, r: Rect, c: Color) {
+        let r = self.snap(r);
+        let b = Brush::solid(c);
+        unsafe { GdipFillRectangle(self.g, b.0, r.x, r.y, r.w, r.h) };
+    }
+
+    /// Fills a rectangle with colours from top to bottom.
+    pub fn sky(&self, r: Rect, top: Color, bottom: Color) {
+        let b = Brush::gradient((0.0, r.y - 1.0), (0.0, r.bottom() + 1.0), &[(0.0, top), (1.0, bottom)]);
+        unsafe { GdipFillRectangle(self.g, b.0, r.x, r.y, r.w, r.h) };
+    }
+
+    pub fn rounded(&self, r: Rect, radius: f32, c: Color) {
+        self.fill(&Path::rounded(self.snap(r), radius), &Brush::solid(c));
+    }
+
+    /// The same, but not moved onto whole pixels. For symbols.
+    pub fn rounded_free(&self, r: Rect, radius: f32, c: Color) {
+        self.fill(&Path::rounded(r, radius), &Brush::solid(c));
+    }
+
+    /// Only lets what is drawn inside this rectangle through.
+    pub fn within(&self, r: Rect, draw: impl FnOnce()) {
+        let r = self.snap(r);
+        unsafe {
+            GdipSetClipRect(self.g, r.x, r.y, r.w, r.h, CombineModeReplace);
+            draw();
+            GdipResetClip(self.g);
+        }
+    }
+
+    /// `from` and `to` are where the first and the last colour are.
+    pub fn rounded_gradient(&self, r: Rect, radius: f32, from: (f32, f32), to: (f32, f32), stops: &[(f32, Color)]) {
+        self.fill(&Path::rounded(self.snap(r), radius), &Brush::gradient(from, to, stops));
+    }
+
+    /// Draws a border inside the rectangle.
+    pub fn border(&self, r: Rect, radius: f32, c: Color, width: f32) {
+        let r = self.snap(r);
+        let w = (width * self.scale).round().max(1.0) / self.scale;
+        let (path, pen) = (Path::rounded(r.grow(-w / 2.0), radius - w / 2.0), Pen::new(c, w));
+        unsafe { GdipDrawPath(self.g, pen.0, path.0) };
+    }
+
+    /// A soft shadow below a rounded rectangle.
+    pub fn shadow(&self, r: Rect, radius: f32, c: Color, strength: f32, blur: f32, drop: f32) {
+        // Many faint layers add up to a smooth edge.
+        let n = (blur * 1.5).max(6.0) as i32;
+        let r = self.snap(r);
+        for i in 0..n {
+            let k = i as f32 / (n - 1) as f32; // 0 outside, 1 inside
+            let grow = blur * (1.0 - k) - blur * 0.35 * k;
+            let a = strength / n as f32 * (0.35 + 1.3 * k);
+            let layer = Rect { y: r.y + drop, ..r }.grow(grow);
+            let c = crate::theme::alpha(c, (a * 255.0).round().max(1.0) as u8);
+            self.fill(&Path::rounded(layer, (radius + grow).max(1.0)), &Brush::solid(c));
+        }
+    }
+
+    pub fn circle(&self, (x, y): (f32, f32), r: f32, c: Color) {
+        let b = Brush::solid(c);
+        unsafe { GdipFillEllipse(self.g, b.0, x - r, y - r, r * 2.0, r * 2.0) };
+    }
+
+    pub fn ring(&self, (x, y): (f32, f32), r: f32, c: Color, width: f32) {
+        let pen = Pen::new(c, width);
+        unsafe { GdipDrawEllipse(self.g, pen.0, x - r, y - r, r * 2.0, r * 2.0) };
+    }
+
+    /// Angles in degrees, clockwise from the right.
+    pub fn arc(&self, (x, y): (f32, f32), r: f32, from: f32, to: f32, c: Color, width: f32) {
+        let pen = Pen::new(c, width);
+        unsafe { GdipDrawArc(self.g, pen.0, x - r, y - r, r * 2.0, r * 2.0, from, to - from) };
+    }
+
+    pub fn line(&self, points: &[(f32, f32)], c: Color, width: f32) {
+        let pen = Pen::new(c, width);
+        let p: Vec<PointF> = points.iter().map(|&(x, y)| PointF { X: x, Y: y }).collect();
+        unsafe { GdipDrawLines(self.g, pen.0, p.as_ptr(), p.len() as i32) };
+    }
+
+    /// A filled shape with slightly rounded corners.
+    pub fn shape(&self, points: &[(f32, f32)], c: Color, soft: f32) {
+        let p: Vec<PointF> = points.iter().map(|&(x, y)| PointF { X: x, Y: y }).collect();
+        let (brush, pen) = (Brush::solid(c), Pen::new(c, soft));
+        unsafe {
+            GdipFillPolygon(self.g, brush.0, p.as_ptr(), p.len() as i32, 0);
+            GdipDrawPolygon(self.g, pen.0, p.as_ptr(), p.len() as i32);
+        }
+    }
+
+    /// A tail that starts as a point and gets wider and stronger towards its end.
+    pub fn tail(&self, points: &[(f32, f32)], width: f32, c: Color) {
+        let mut p: Vec<(f32, f32)> = vec![];
+        for &q in points {
+            if p.last().is_none_or(|l| (l.0 - q.0).hypot(l.1 - q.1) > 1.0) {
+                p.push(q);
+            }
+        }
+        let (Some(&start), Some(&end)) = (p.first(), p.last()) else { return };
+        if (start.0 - end.0).hypot(start.1 - end.1) < 4.0 {
+            return;
+        }
+        let n = p.len();
+        // One side there, the other side back, so that nothing is painted twice.
+        let side = |i: usize, s: f32| {
+            let (a, b) = (p[i.saturating_sub(1)], p[(i + 1).min(n - 1)]);
+            let len = (b.0 - a.0).hypot(b.1 - a.1).max(0.01);
+            let half = width * i as f32 / (n - 1) as f32 * s;
+            PointF { X: p[i].0 - (b.1 - a.1) / len * half, Y: p[i].1 + (b.0 - a.0) / len * half }
+        };
+        let around: Vec<PointF> = (0..n).map(|i| side(i, 1.0)).chain((0..n).rev().map(|i| side(i, -1.0))).collect();
+        let brush = Brush::gradient(start, end, &[(0.0, crate::theme::alpha(c, 0)), (1.0, c)]);
+        unsafe { GdipFillPolygon(self.g, brush.0, around.as_ptr(), around.len() as i32, 1) };
+    }
+
+    /// Fills outlines such as the wordmark, scaled by `k` and moved to `at`.
+    pub fn outline(&self, steps: &[Step], at: (f32, f32), k: f32, fill: &[(f32, Color)], across: (f32, f32)) {
+        let path = Path::new();
+        let p = |(x, y): (f32, f32)| (at.0 + x * k, at.1 + y * k);
+        let mut pen = (0.0, 0.0);
+        for s in steps {
+            unsafe {
+                match *s {
+                    Step::Move(to) => {
+                        GdipClosePathFigure(path.0);
+                        pen = p(to);
+                    }
+                    Step::Line(to) => {
+                        let to = p(to);
+                        GdipAddPathLine(path.0, pen.0, pen.1, to.0, to.1);
+                        pen = to;
+                    }
+                    Step::Curve(c) => {
+                        let [a, b, to] = c.map(p);
+                        GdipAddPathBezier(path.0, pen.0, pen.1, a.0, a.1, b.0, b.1, to.0, to.1);
+                        pen = to;
+                    }
+                }
+            }
+        }
+        unsafe { GdipClosePathFigure(path.0) };
+        match fill {
+            [(_, c)] => self.fill(&path, &Brush::solid(*c)),
+            _ => self.fill(&path, &Brush::gradient((across.0, 0.0), (across.1, 0.0), fill)),
+        }
     }
 }
 
-/// VoidPad's mark: a dark tile with a glowing ring and a play notch.
-pub fn logo(c: &Canvas, x: f32, y: f32, s: f32) {
-    c.fill_rrect_gradient(x, y, s, s, s * 0.24, rgb(0x2A2440), rgb(0x0B0C12), false);
-    c.stroke_rrect(x + 0.5, y + 0.5, s - 1.0, s - 1.0, s * 0.24, argb(40, 255, 255, 255), 1.0);
-    let (cx, cy) = (x + s / 2.0, y + s / 2.0);
-    let r = s * 0.3;
-    c.stroke_circle(cx, cy, r, argb(60, 155, 140, 255), s * 0.13);
-    c.arc(cx, cy, r, 200.0, 250.0, rgb(0xA89BFF), s * 0.075);
-    c.arc(cx, cy, r, 60.0, 90.0, rgb(0x6EE7F2), s * 0.075);
-    glyph_play(c, cx + s * 0.02, cy, s * 0.26, rgb(0xF4F4F8));
+// ---- Text ------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// The fonts for one scale.
+pub struct Text {
+    fonts: [HFONT; Style::ALL.len()],
+    dc: HDC,
+    pub scale: f32,
+}
+
+impl Text {
+    /// `smooth` is for text on see-through windows, where ClearType cannot work.
+    pub fn new(scale: f32, smooth: bool) -> Text {
+        let font = |s: Style| {
+            let (name, weight) = if s.semibold() { ("Segoe UI Semibold", 600) } else { ("Segoe UI", 400) };
+            let quality = if smooth { ANTIALIASED_QUALITY } else { CLEARTYPE_QUALITY };
+            let height = -(s.size() * scale).round().max(1.0) as i32;
+            let (charset, family) = (DEFAULT_CHARSET as u32, (DEFAULT_PITCH | FF_SWISS) as u32);
+            unsafe { CreateFontW(height, 0, 0, 0, weight, 0, 0, 0, charset, 0, 0, quality as u32, family, wide(name).as_ptr()) }
+        };
+        Text { fonts: Style::ALL.map(font), dc: unsafe { CreateCompatibleDC(null_mut()) }, scale }
+    }
+
+    fn font(&self, s: Style) -> HFONT {
+        self.fonts[Style::ALL.iter().position(|&a| a == s).unwrap_or(0)]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// `y` is the baseline. For centred and right-aligned text, `x` is the middle or the end.
+    pub fn draw(&self, dc: HDC, text: &str, x: f32, y: f32, style: Style, c: Color, align: Align) {
+        let w: Vec<u16> = text.encode_utf16().collect();
+        let along = match align {
+            Align::Left => TA_LEFT,
+            Align::Center => TA_CENTER,
+            Align::Right => TA_RIGHT,
+        };
+        unsafe {
+            let old = SelectObject(dc, self.font(style));
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, colorref(c));
+            SetTextAlign(dc, TA_BASELINE | along);
+            let (x, y) = ((x * self.scale).round() as i32, (y * self.scale).round() as i32);
+            TextOutW(dc, x, y, w.as_ptr(), w.len() as i32);
+            SelectObject(dc, old);
+        }
+    }
+
+    /// Shortens the text with "…" if it is too wide.
+    pub fn fit(&self, text: &str, style: Style, width: f32) -> String {
+        if self.width(text, style) <= width {
+            return text.to_string();
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let short = |n: usize| chars[..n].iter().collect::<String>().trim_end().to_string() + "…";
+        let (mut lo, mut hi) = (0, chars.len());
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if self.width(&short(mid), style) <= width { lo = mid } else { hi = mid - 1 }
+        }
+        short(lo)
+    }
+}
+
+impl Measure for Text {
+    fn width(&self, text: &str, style: Style) -> f32 {
+        let w: Vec<u16> = text.encode_utf16().collect();
+        let mut size = SIZE { cx: 0, cy: 0 };
+        unsafe {
+            SelectObject(self.dc, self.font(style));
+            GetTextExtentPoint32W(self.dc, w.as_ptr(), w.len() as i32, &mut size);
+        }
+        size.cx as f32 / self.scale
+    }
+}
+
+impl Drop for Text {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteDC(self.dc);
+            for f in self.fonts {
+                DeleteObject(f);
+            }
+        }
+    }
+}
+
+/// Copies part of one picture onto another.
+pub fn copy(to: HDC, from: HDC, at: POINT, w: i32, h: i32) {
+    unsafe { BitBlt(to, at.x, at.y, w, h, from, at.x, at.y, SRCCOPY) };
 }

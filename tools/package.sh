@@ -15,6 +15,7 @@ exe() {
   cargo build --release --target x86_64-pc-windows-gnu
   rm -rf dist && mkdir -p dist/stage
   cp target/x86_64-pc-windows-gnu/release/voidpad.exe dist/stage/VoidPad.exe
+  tools/check_exe.py dist/stage/VoidPad.exe
   cp installer/README.txt dist/stage/README.txt
 }
 installer() {
@@ -23,8 +24,8 @@ installer() {
 zips() {
   rm -f dist/VoidPad-"$VER"-portable.zip dist/VoidPad-"$VER"-source.zip
   (cd dist/stage && zip -q -9 ../VoidPad-"$VER"-portable.zip VoidPad.exe README.txt)
-  zip -q -9 -r dist/VoidPad-"$VER"-source.zip LICENSE Cargo.toml Cargo.lock build.rs README.md \
-    src res installer tools .github .signpath
+  zip -q -9 -r dist/VoidPad-"$VER"-source.zip LICENSE Cargo.toml Cargo.lock rust-toolchain.toml build.rs README.md docs \
+    src tests res installer tools .github .signpath
 }
 
 case "${1:-all}" in
