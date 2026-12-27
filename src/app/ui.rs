@@ -119,7 +119,7 @@ pub fn open(model: Model) {
         CreateWindowExW(0, class.as_ptr(), title.as_ptr(), STYLE, x, y, w, h, null_mut(), null_mut(), instance(), null())
     };
     if hwnd.is_null() {
-        return;
+        return super::trouble::say("VoidPad is on, but its window could not be opened. Restarting VoidPad may help.");
     }
     let text = Text::new(scale, false);
     let mut live = Live::new(system::animations());

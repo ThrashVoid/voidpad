@@ -69,8 +69,8 @@ jobs:
           sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
             gcc-mingw-w64-x86-64 nsis zip
-          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-gnu
-          rustup default stable
+          rustup show active-toolchain || rustup toolchain install # the one in rust-toolchain.toml
+          rustc --version
 
       - name: Read version
         id: version

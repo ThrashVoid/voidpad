@@ -15,6 +15,11 @@ fn folder() -> Option<PathBuf> {
     std::env::var_os("APPDATA").filter(|p| !p.is_empty()).map(|p| PathBuf::from(p).join("VoidPad"))
 }
 
+/// Where a crash is noted.
+pub fn error_file() -> Option<PathBuf> {
+    folder().map(|f| f.join("error.txt"))
+}
+
 pub struct Loaded {
     pub settings: Settings,
     /// There are no settings yet, so this is the first start.
