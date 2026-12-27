@@ -1,7 +1,8 @@
 //! Asks Windows what is playing, on a thread of its own because players can
 //! take a while to answer. Needs Windows 10 1809; without it there is no title.
 
-use super::util::post;
+use super::emit;
+use crate::Event;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows::Media::Control::{
@@ -64,8 +65,8 @@ fn read(manager: &Manager) -> Result<Option<NowPlaying>> {
 /// How long after a key press to look. Players need a moment, some need long.
 const LOOK_AT_MS: [u64; 5] = [120, 300, 600, 1000, 1600];
 
-/// Starts the thread. It posts `msg` with the id in wparam for each answer.
-pub fn start(hwnd: isize, msg: u32) {
+/// Starts the thread. It sends `Event::Playing` for each answer.
+pub fn start() {
     std::thread::spawn(move || {
         if windows::core::init_mta().is_err() {
             return;
@@ -122,7 +123,7 @@ pub fn start(hwnd: isize, msg: u32) {
                 if now.is_some() && now != told && (changed || last) {
                     *ANSWER.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
                     told = now;
-                    post(hwnd as _, msg, id as usize, 0);
+                    emit(Event::Playing { id });
                 }
             }
             before = told.or(before);

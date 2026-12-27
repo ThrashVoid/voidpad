@@ -3,6 +3,7 @@
 //! Only times and numbers here; `app::paint` draws them.
 
 use crate::gesture::Gesture;
+pub use crate::gesture::PadFrame;
 use crate::view::Control;
 use std::collections::VecDeque;
 
@@ -46,25 +47,10 @@ impl Glide {
     }
 }
 
-/// What the input thread reports about the pad: positions are 0..=1 across
-/// and down the touchpad.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PadFrame {
-    pub fingers: [(f32, f32); 5],
-    pub count: usize,
-    /// The track change that is coming up, and how close it is.
-    pub leaning: Option<(Gesture, f32)>,
-}
-
-impl PadFrame {
-    pub fn points(&self) -> &[(f32, f32)] {
-        &self.fingers[..self.count.min(5)]
-    }
-    fn center(&self) -> Option<(f32, f32)> {
-        let p = self.points();
-        let n = p.len() as f32;
-        (!p.is_empty()).then(|| (p.iter().map(|q| q.0).sum::<f32>() / n, p.iter().map(|q| q.1).sum::<f32>() / n))
-    }
+fn center(f: &PadFrame) -> Option<(f32, f32)> {
+    let p = f.points();
+    let n = p.len() as f32;
+    (!p.is_empty()).then(|| (p.iter().map(|q| q.0).sum::<f32>() / n, p.iter().map(|q| q.1).sum::<f32>() / n))
 }
 
 #[derive(Debug)]
@@ -118,7 +104,7 @@ impl Live {
                 self.trail.clear(); // the centre jumps when a finger joins or leaves
             }
             self.frame = f;
-            if let (true, Some((x, y))) = (self.motion, f.center()) {
+            if let (true, Some((x, y))) = (self.motion, center(&f)) {
                 self.trail.push_back((now, x, y));
             }
         } else {

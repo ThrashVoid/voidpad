@@ -5,21 +5,26 @@
 //! The hooks can run inside `SendInput`, so nothing is sent while the state is
 //! borrowed.
 
+use super::turn::Turn;
 use super::util::{event_ms, instance, now_ms, post, wide};
-use super::{audio, media, ptp};
-use crate::gesture::{Action, Button, Fired, Finger, GestureEngine};
+use super::{emit, ptp, set_sink};
+#[cfg(feature = "media")]
+use super::{audio, media};
+use crate::gesture::{Action, Button, Fired, Finger, GestureEngine, PadFrame};
 use crate::hold::{Do, HoldTracker};
-use crate::live::PadFrame;
 use crate::settings::Settings;
+use crate::{Event, KeyEvent, Options, Role};
 use std::cell::RefCell;
+use std::os::windows::io::AsRawHandle;
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::*};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
 use windows_sys::Win32::System::RemoteDesktop::*;
-use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
-use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows_sys::Win32::System::Threading::{GetCurrentThread, INFINITE, SetThreadPriority, THREAD_PRIORITY_HIGHEST, WaitForSingleObject};
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -35,6 +40,8 @@ const IN_QUIT: u32 = WM_APP + 5;
 #[cfg(feature = "devtools")]
 const IN_TOUCH: u32 = WM_APP + 6;
 
+const IN_KEY: u32 = WM_APP + 7;
+
 const TIMER_HOLD: usize = 1;
 const TIMER_DEVICES: usize = 2;
 /// The mouse hook stays this long after a hold, for late clicks and scrolling
@@ -47,12 +54,8 @@ const ALT_PRESS_MS: u64 = 400;
 /// A key no program uses. Pressed while Alt is down, it keeps the menu bar shut.
 const VK_UNUSED: u16 = 0xE8;
 
-// Messages to the main window.
-pub const UI_HOLD: u32 = WM_APP + 20; // wparam: 1 held, 0 released
-pub const UI_FIRED: u32 = WM_APP + 21; // wparam: index in Gesture::ALL, lparam: media id
-pub const UI_LIVE: u32 = WM_APP + 22;
-pub const UI_TOUCHPAD: u32 = WM_APP + 23; // wparam: 1 connected
-pub const UI_LISTENING: u32 = WM_APP + 24; // wparam: 1 the keyboard hook works
+/// The host's hook may not wait longer than this for an answer.
+const KEY_ANSWER_MS: u32 = 200;
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static SETTINGS: Mutex<Option<Settings>> = Mutex::new(None);
@@ -60,10 +63,20 @@ static LIVE: Mutex<Option<PadFrame>> = Mutex::new(None);
 /// Someone looks at the picture of the pad.
 static WATCHED: AtomicBool = AtomicBool::new(false);
 static MEDIA_ID: AtomicU32 = AtomicU32::new(0);
+/// Windows allows one touchpad registration per process, so one listener as well.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+static STOPPING: AtomicBool = AtomicBool::new(false);
+// What the host's keyboard hook has to know, so that most keys need no answer.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static HELD: AtomicBool = AtomicBool::new(false);
+static HOLD_VK: AtomicU32 = AtomicU32::new(0);
 
 struct Input {
     hwnd: HWND,
-    main: HWND,
+    act: bool,
+    own_hook: bool,
+    /// Gestures are handled here now, not by another program.
+    active: bool,
     settings: Settings,
     engine: GestureEngine,
     hold: HoldTracker,
@@ -92,39 +105,94 @@ fn with<R>(f: impl FnOnce(&mut Input) -> R) -> Option<R> {
 
 // ---- For the other threads ----------------------------------------------------
 
-pub fn start(main: isize, settings: Settings) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || run(main as HWND, settings))
+/// Listens until it is dropped.
+pub struct Listener {
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// Starts listening. Returns None if this program already has a listener.
+///
+/// `on_event` is called on VoidPad's own threads, sometimes from a hook that
+/// Windows waits for. It must return at once and may not call [`Listener::key`].
+pub fn start(options: Options, on_event: impl Fn(Event) + Send + Sync + 'static) -> Option<Listener> {
+    if RUNNING.swap(true, AcqRel) {
+        return None;
+    }
+    STOPPING.store(false, Release);
+    WATCHED.store(false, Release);
+    *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    set_sink(Some(Arc::new(on_event)));
+    #[cfg(feature = "media")]
+    if options.act {
+        // These two stay for good; without work they only sleep.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            audio::start(volume_keys);
+            media::start();
+        });
+    }
+    let thread = std::thread::spawn(move || {
+        run(options);
+        ACTIVE.store(false, Release);
+        set_sink(None);
+        RUNNING.store(false, Release);
+    });
+    Some(Listener { thread })
 }
 
 fn tell(msg: u32) {
     post(WINDOW.load(Acquire) as HWND, msg, 0, 0);
 }
 
-pub fn configure(s: Settings) {
-    *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
-    tell(IN_CONFIGURE);
+impl Listener {
+    pub fn configure(&self, s: Settings) {
+        *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
+        tell(IN_CONFIGURE);
+    }
+
+    /// Windows quietly drops a hook that was too slow, so set it anew now and then.
+    pub fn refresh_hooks(&self) {
+        tell(IN_REHOOK);
+    }
+
+    /// Send `Event::Fingers` while the key is held, because someone looks at the pad.
+    pub fn watch(&self, on: bool) {
+        WATCHED.store(on, Release);
+    }
+
+    /// The newest picture of the pad, once.
+    pub fn fingers(&self) -> Option<PadFrame> {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// For a host with a low-level keyboard hook of its own: pass every key on
+    /// from there. If this returns true, keep the key from other programs.
+    /// Keys that cannot matter return at once.
+    pub fn key(&self, k: KeyEvent) -> bool {
+        let known = k.vk == HOLD_VK.load(Acquire) || k.vk == VK_CAPITAL as u32 || HELD.load(Acquire);
+        if !known || !ACTIVE.load(Acquire) || k.vk > 0xFF || !counts(&k) {
+            return false;
+        }
+        // Packed instead of a pointer, because the answer may come too late.
+        let packed = k.vk as usize | ((k.scan & 0xFF) as usize) << 8 | ((k.flags & 0xFF) as usize) << 16;
+        let mut answer = 0;
+        let hwnd = WINDOW.load(Acquire) as HWND;
+        let ok = unsafe { SendMessageTimeoutW(hwnd, IN_KEY, packed, k.time as isize, SMTO_NORMAL, KEY_ANSWER_MS, &mut answer) };
+        ok != 0 && answer == 1
+    }
 }
 
-/// Windows quietly drops a hook that was too slow, so set it anew now and then.
-pub fn refresh_hooks() {
-    tell(IN_REHOOK);
-}
-
-pub fn stop() {
-    tell(IN_QUIT);
-}
-
-pub fn watch(on: bool) {
-    WATCHED.store(on, Release);
-}
-
-pub fn live_frame() -> Option<PadFrame> {
-    LIVE.lock().unwrap_or_else(|e| e.into_inner()).take()
+impl Drop for Listener {
+    fn drop(&mut self) {
+        STOPPING.store(true, Release);
+        tell(IN_QUIT);
+        unsafe { WaitForSingleObject(self.thread.as_raw_handle() as HANDLE, 1000) };
+    }
 }
 
 /// Presses the volume keys, for when the speaker cannot be reached directly.
 /// Each press is two percent.
-pub fn volume_keys(percent: i32, mute: bool) {
+fn volume_keys(percent: i32, mute: bool) {
     let vk = if percent > 0 { VK_VOLUME_UP } else { VK_VOLUME_DOWN };
     for _ in 0..(percent.abs() + 1) / 2 {
         press(vk);
@@ -154,15 +222,16 @@ fn mask_alt() {
     send(&[key(VK_UNUSED, 0, 0), key(VK_UNUSED, 0, KEYEVENTF_KEYUP)]);
 }
 
-fn again(k: &KBDLLHOOKSTRUCT) -> INPUT {
+fn again(k: &KeyEvent) -> INPUT {
     let extended = if k.flags & LLKHF_EXTENDED != 0 { KEYEVENTF_EXTENDEDKEY } else { 0 };
-    key(k.vkCode as u16, (k.scanCode & 0xFF) as u16, extended)
+    key(k.vk as u16, (k.scan & 0xFF) as u16, extended)
 }
 
 // ---- The keyboard -----------------------------------------------------------------
 
 impl Input {
     fn start_hold(&mut self, t: u64) {
+        HELD.store(true, Release);
         self.engine.hold_start(t);
         self.hold_started = t;
         self.alt_masked = false;
@@ -170,6 +239,7 @@ impl Input {
     }
 
     fn end_hold(&mut self, t: u64) {
+        HELD.store(false, Release);
         self.engine.hold_end(t);
         self.hold_ended = t;
         post(self.hwnd, IN_HOLD, 0, 0);
@@ -185,28 +255,35 @@ impl Input {
 }
 
 unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let pass = || unsafe { CallNextHookEx(null_mut(), code, wp, lp) };
-    if code != HC_ACTION as i32 {
-        return pass();
-    }
-    let k = unsafe { *(lp as *const KBDLLHOOKSTRUCT) };
+    let swallow = code == HC_ACTION as i32 && {
+        let k = unsafe { *(lp as *const KBDLLHOOKSTRUCT) };
+        let k = KeyEvent { vk: k.vkCode, scan: k.scanCode, flags: k.flags, time: k.time, extra: k.dwExtraInfo };
+        counts(&k) && handle_key(&k)
+    };
+    if swallow { 1 } else { unsafe { CallNextHookEx(null_mut(), code, wp, lp) } }
+}
+
+/// Did a person press this key?
+fn counts(k: &KeyEvent) -> bool {
     // On keyboards with AltGr, Windows adds a Left Ctrl nobody pressed.
-    let made_up = k.vkCode == VK_LCONTROL as u32 && k.scanCode & 0x200 != 0;
-    if k.dwExtraInfo == MAGIC || made_up {
-        return pass();
-    }
-    let down = matches!(wp as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+    let made_up = k.vk == VK_LCONTROL as u32 && k.scan & 0x200 != 0;
+    k.extra != MAGIC && !made_up
+}
+
+/// Returns true if no other program may see this key.
+fn handle_key(k: &KeyEvent) -> bool {
+    let down = k.flags & LLKHF_UP == 0;
     let done = with(|i| {
         let t = event_ms(k.time);
         let used = i.engine.had_activity();
-        let reply = i.hold.key(t, k.vkCode, down, used);
+        let reply = i.hold.key(t, k.vk, down, used);
         let mut mask = false;
         for d in &reply.tasks {
             match d {
                 Do::Start => i.start_hold(t),
                 Do::End => {
                     let plain = !used && t.saturating_sub(i.hold_started) < ALT_PRESS_MS;
-                    mask = i.settings.hold_key.is_alt() && k.vkCode == i.settings.hold_key.vk() && !plain && !i.alt_masked;
+                    mask = i.settings.hold_key.is_alt() && k.vk == i.settings.hold_key.vk() && !plain && !i.alt_masked;
                     i.end_hold(t);
                 }
                 _ => {}
@@ -214,7 +291,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         }
         (reply, mask)
     });
-    let Some((reply, mask)) = done else { return pass() };
+    let Some((reply, mask)) = done else { return false };
     if mask {
         mask_alt();
     }
@@ -222,14 +299,14 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
     for d in &reply.tasks {
         match d {
             Do::PressCapsLock => keys.extend([key(VK_CAPITAL, 0x3A, 0), key(VK_CAPITAL, 0x3A, KEYEVENTF_KEYUP)]),
-            Do::Resend => keys.push(again(&k)),
+            Do::Resend => keys.push(again(k)),
             _ => {}
         }
     }
     if !keys.is_empty() {
         send(&keys);
     }
-    if reply.swallow { 1 } else { pass() }
+    reply.swallow
 }
 
 // ---- The mouse ---------------------------------------------------------------------
@@ -322,7 +399,7 @@ impl Input {
         }
         let old = LIVE.lock().unwrap_or_else(|e| e.into_inner()).replace(f);
         if old.is_none() {
-            post(self.main, UI_LIVE, 0, 0);
+            emit(Event::Fingers);
         }
     }
 
@@ -343,7 +420,7 @@ impl Input {
 
     /// Sets the keyboard hook again, in front of everyone else's.
     fn hook_keyboard(&mut self) {
-        if self.hold.held() {
+        if self.hold.held() || !self.active || !self.own_hook {
             return;
         }
         let new = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), instance(), 0) };
@@ -353,7 +430,39 @@ impl Input {
                 unsafe { UnhookWindowsHookEx(old) };
             }
         }
-        post(self.main, UI_LISTENING, !self.keyboard_hook.is_null() as usize, 0);
+        emit(Event::Listening(!self.keyboard_hook.is_null()));
+    }
+
+    fn unhook_keyboard(&mut self) {
+        let hook = std::mem::replace(&mut self.keyboard_hook, null_mut());
+        if !hook.is_null() {
+            unsafe { UnhookWindowsHookEx(hook) };
+        }
+    }
+
+    // ---- Taking turns -------------------------------------------------------------------
+
+    fn activate(&mut self) {
+        self.active = true;
+        ACTIVE.store(true, Release);
+        self.pad.reset();
+        ptp::register(self.hwnd);
+        self.hook_keyboard();
+        emit(Event::Active(true));
+    }
+
+    fn deactivate(&mut self) {
+        if !std::mem::take(&mut self.active) {
+            return;
+        }
+        ACTIVE.store(false, Release);
+        self.abandon();
+        self.waiting.clear();
+        self.unhook_keyboard();
+        self.unhook_mouse();
+        ptp::unregister();
+        unsafe { KillTimer(self.hwnd, TIMER_HOLD) };
+        emit(Event::Active(false));
     }
 
     fn hook_mouse(&mut self) {
@@ -396,48 +505,61 @@ impl Input {
 
 /// Never called from a hook.
 fn perform(fired: Vec<Fired>) {
-    let Some((main, mask)) = with(|i| {
+    let Some((act, mask)) = with(|i| {
         let mask = !fired.is_empty() && i.hold.held() && i.settings.hold_key.is_alt() && !std::mem::replace(&mut i.alt_masked, true);
-        (i.main, mask)
+        (i.act, mask)
     }) else {
         return;
     };
     if mask {
         mask_alt();
     }
-    for f in fired {
-        let next_id = || MEDIA_ID.fetch_add(1, Relaxed).wrapping_add(1);
-        let mut id = 0;
-        match f.action {
-            Action::VolumeUp => audio::change(f.steps as i32),
-            Action::VolumeDown => audio::change(-(f.steps as i32)),
-            Action::Mute => audio::toggle_mute(),
-            Action::PlayPause => {
-                id = next_id();
-                press(VK_MEDIA_PLAY_PAUSE);
-                media::ask(media::Ask::PlayPause, id);
-            }
-            Action::Next | Action::Previous => {
-                id = next_id();
-                press(if f.action == Action::Next { VK_MEDIA_NEXT_TRACK } else { VK_MEDIA_PREV_TRACK });
-                media::ask(media::Ask::Track, id);
-            }
+    for Fired { gesture, action, steps } in fired {
+        let asks = act && matches!(action, Action::PlayPause | Action::Next | Action::Previous);
+        let id = if asks && cfg!(feature = "media") { MEDIA_ID.fetch_add(1, Relaxed).wrapping_add(1) } else { 0 };
+        if act {
+            perform_one(action, steps as i32, id);
         }
-        let gesture = crate::gesture::Gesture::ALL.iter().position(|&g| g == f.gesture).unwrap_or(0);
-        post(main, UI_FIRED, gesture, id as isize);
+        emit(Event::Fired { gesture, action, steps, id });
+    }
+}
+
+#[cfg(feature = "media")]
+fn perform_one(action: Action, steps: i32, id: u32) {
+    match action {
+        Action::VolumeUp => audio::change(steps),
+        Action::VolumeDown => audio::change(-steps),
+        Action::Mute => audio::toggle_mute(),
+        Action::PlayPause => {
+            press(VK_MEDIA_PLAY_PAUSE);
+            media::ask(media::Ask::PlayPause, id);
+        }
+        Action::Next | Action::Previous => {
+            press(if action == Action::Next { VK_MEDIA_NEXT_TRACK } else { VK_MEDIA_PREV_TRACK });
+            media::ask(media::Ask::Track, id);
+        }
+    }
+}
+
+#[cfg(not(feature = "media"))]
+fn perform_one(action: Action, steps: i32, _: u32) {
+    match action {
+        Action::VolumeUp => volume_keys(steps, false),
+        Action::VolumeDown => volume_keys(-steps, false),
+        Action::Mute => volume_keys(0, true),
+        Action::PlayPause => press(VK_MEDIA_PLAY_PAUSE),
+        Action::Next => press(VK_MEDIA_NEXT_TRACK),
+        Action::Previous => press(VK_MEDIA_PREV_TRACK),
     }
 }
 
 fn touchpad_changed() {
     let here = ptp::present();
-    let main = with(|i| {
+    with(|i| {
         i.pad.reset();
         i.touchpad = here;
-        i.main
     });
-    if let Some(main) = main {
-        post(main, UI_TOUCHPAD, here as usize, 0);
-    }
+    emit(Event::Touchpad(here));
 }
 
 unsafe extern "system" fn desktop_switched(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
@@ -475,6 +597,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if let Some(s) = new {
                     with(|i| {
                         i.settings = s;
+                        HOLD_VK.store(s.hold_key.vk(), Release);
                         i.engine.configure(s);
                         if !i.hold.configure(s.enabled, s.hold_key).is_empty() {
                             i.end_hold(now_ms());
@@ -488,20 +611,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return 0;
             }
             IN_HOLD => {
-                let main = with(|i| {
-                    if wp == 1 {
+                let on = with(|i| {
+                    let on = wp == 1 && i.active;
+                    if on {
                         i.hook_mouse();
                     }
-                    i.main
+                    on.then_some(i.act)
                 });
-                if wp == 1 {
+                if let Some(Some(_act)) = on {
                     SetTimer(hwnd, TIMER_HOLD, 50, None);
-                    media::ask(media::Ask::Before, 0);
+                    #[cfg(feature = "media")]
+                    if _act {
+                        media::ask(media::Ask::Before, 0);
+                    }
                 }
-                if let Some(main) = main {
-                    post(main, UI_HOLD, wp, 0);
-                }
+                emit(Event::Hold(wp == 1));
                 return 0;
+            }
+            IN_KEY => {
+                let part = |shift: u32| (wp >> shift & 0xFF) as u32;
+                let k = KeyEvent { vk: part(0), scan: part(8), flags: part(16), time: lp as u32, extra: 0 };
+                return handle_key(&k) as LRESULT;
             }
             IN_REHOOK => {
                 with(|i| i.hook_keyboard());
@@ -543,7 +673,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
-fn run(main: HWND, settings: Settings) {
+fn run(Options { role, settings, act, keyboard_hook: own_hook }: Options) {
     unsafe {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         let class = wide("VoidPadInput");
@@ -566,12 +696,14 @@ fn run(main: HWND, settings: Settings) {
             null(),
         );
         if hwnd.is_null() {
-            post(main, UI_LISTENING, 0, 0);
+            emit(Event::Listening(false));
             return;
         }
         INPUT.set(Some(Input {
             hwnd,
-            main,
+            act,
+            own_hook,
+            active: false,
             settings,
             engine: GestureEngine::new(settings),
             hold: HoldTracker::new(settings.enabled, settings.hold_key),
@@ -586,25 +718,53 @@ fn run(main: HWND, settings: Settings) {
             alt_masked: false,
             waiting: vec![],
         }));
+        HOLD_VK.store(settings.hold_key.vk(), Release);
+        HELD.store(false, Release);
         WINDOW.store(hwnd as isize, Release);
-        ptp::register(hwnd);
         touchpad_changed();
         WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let (event, flags) = (EVENT_SYSTEM_DESKTOPSWITCH, WINEVENT_OUTOFCONTEXT);
-        SetWinEventHook(event, event, null_mut(), Some(desktop_switched), 0, 0, flags);
-        with(|i| i.hook_keyboard());
+        let switches = SetWinEventHook(event, event, null_mut(), Some(desktop_switched), 0, 0, flags);
         // Settings may have changed before the window was there.
         tell(IN_CONFIGURE);
 
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            DispatchMessageW(&msg);
-        }
+        listen(role);
+
         WINDOW.store(0, Release);
-        with(|i| {
-            i.unhook_mouse();
-            UnhookWindowsHookEx(i.keyboard_hook);
-        });
+        with(|i| i.deactivate());
+        UnhookWinEvent(switches);
+        WTSUnRegisterSessionNotification(hwnd);
         DestroyWindow(hwnd);
+    }
+}
+
+/// Handles messages until `IN_QUIT`, and takes turns with other programs meanwhile.
+unsafe fn listen(role: Role) {
+    let mut turn = Turn::new(role);
+    if turn.is_none() {
+        with(|i| i.activate()); // nobody to agree with
+    }
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    while !STOPPING.load(Acquire) {
+        while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            if msg.message == WM_QUIT {
+                return;
+            }
+            unsafe { DispatchMessageW(&msg) };
+        }
+        let handle = turn.as_ref().and_then(|t| t.handle());
+        let handles = handle.as_slice();
+        let (count, wake) = (handles.len() as u32, QS_ALLINPUT);
+        let got = unsafe { MsgWaitForMultipleObjectsEx(count, handles.as_ptr(), INFINITE, wake, MWMO_INPUTAVAILABLE) };
+        // The mutex counts as ours too if its last owner crashed.
+        if let Some(t) = turn.as_mut().filter(|_| count == 1 && matches!(got, WAIT_OBJECT_0 | WAIT_ABANDONED_0)) {
+            if t.mine() {
+                with(|i| i.deactivate()); // before the other program starts
+            }
+            t.next();
+            if t.mine() {
+                with(|i| i.activate());
+            }
+        }
     }
 }

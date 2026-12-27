@@ -24,7 +24,7 @@ zips() {
   rm -f dist/VoidPad-"$VER"-portable.zip dist/VoidPad-"$VER"-source.zip
   (cd dist/stage && zip -q -9 ../VoidPad-"$VER"-portable.zip VoidPad.exe README.txt)
   zip -q -9 -r dist/VoidPad-"$VER"-source.zip LICENSE Cargo.toml Cargo.lock build.rs README.md docs \
-    src res installer tools .github .signpath
+    src crates res installer tools .github .signpath
 }
 
 case "${1:-all}" in

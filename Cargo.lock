@@ -212,8 +212,17 @@ name = "voidpad"
 version = "1.1.0"
 dependencies = [
  "embed-resource",
+ "voidpad-core",
  "windows",
  "windows-core",
+ "windows-sys",
+]
+
+[[package]]
+name = "voidpad-core"
+version = "1.1.0"
+dependencies = [
+ "windows",
  "windows-sys",
 ]
 
