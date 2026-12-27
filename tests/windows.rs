@@ -20,7 +20,11 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const EXE: &str = env!("CARGO_BIN_EXE_voidpad");
+/// The VoidPad to test: the one just built, or the one VOIDPAD_EXE names.
+fn exe() -> String {
+    std::env::var("VOIDPAD_EXE").unwrap_or_else(|_| env!("CARGO_BIN_EXE_voidpad").into())
+}
+
 const MAGIC: usize = 0x564F_4944;
 
 fn wide(s: &str) -> Vec<u16> {
@@ -156,7 +160,7 @@ struct App {
 impl App {
     /// With its settings in a folder of its own, so yours stay as they are.
     fn start(folder: &Path, args: &[&str]) -> App {
-        let child = Command::new(EXE).args(args).env("APPDATA", folder).spawn().unwrap();
+        let child = Command::new(exe()).args(args).env("APPDATA", folder).spawn().unwrap();
         wait_for("VoidPad to start", || !find("VoidPadMain").is_null() && !find("VoidPadInput").is_null());
         ms(500);
         App { child, folder: folder.into() }
@@ -261,7 +265,7 @@ fn gestures() {
     println!("caps lock toggled: {toggled}");
     assert_eq!(hold(|| ms(900)), [], "a long press alone does nothing");
 
-    let quit = Command::new(EXE).arg("--quit").env("APPDATA", &folder).status().unwrap();
+    let quit = Command::new(exe()).arg("--quit").env("APPDATA", &folder).status().unwrap();
     assert!(quit.success());
     wait_for("VoidPad to quit", || app.child.try_wait().unwrap().is_some());
     assert!(app.child.wait().unwrap().success(), "a clean exit");
@@ -328,6 +332,6 @@ fn screen_reader() {
     ms(400);
     shoot("pill-tray", find("VoidPadFeedback"));
     // A second start only brings the window back.
-    assert!(Command::new(EXE).env("APPDATA", &app.folder).status().unwrap().success());
+    assert!(Command::new(exe()).env("APPDATA", &app.folder).status().unwrap().success());
     wait_for("the window to open again", || !find("VoidPadSettings").is_null());
 }
